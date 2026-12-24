@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "upstream": {
+    "repository": "https://github.com/HuhDept/WinRust.git",
+    "branch": "main",
+    "accepted_commits": [
+      "e26f746",
+      "9a67b9b",
+      "8ce0bf0",
+      "751d1b4",
+      "5e6d9f3",
+      "0e1913a",
+      "7fa20cc",
+      "2d830e0",
+      "d710b78"
+    ],
+    "patch_commits": {
+      "21-upstream-stuck-win.patch": "d710b78",
+      "22-upstream-tray-owner.patch": "2d830e0"
+    }
+  },
+  "patches": {
+    "core_candidates": [
+      "09-dock-dpi-backdrop.patch",
+      "10-dock-wake.patch",
+      "13-pin-restore.patch",
+      "18-tray-flicker.patch",
+      "20-dock-system-controls.patch",
+      "21-upstream-stuck-win.patch",
+      "22-upstream-tray-owner.patch"
+    ],
+    "personal_mods": [
+      "01-storage-theme.patch",
+      "02-media-island.patch",
+      "03-dock-controls.patch",
+      "04-chrome-profiles.patch",
+      "05-oxid-integration.patch",
+      "06-capsule-glass.patch",
+      "07-capsule-hide.patch",
+      "08-tray-palette.patch",
+      "11-island-controls.patch",
+      "12-player-and-tray.patch",
+      "14-tray-pocket-direct.patch",
+      "15-virtual-desktop-direct.patch",
+      "16-fullscreen-desktop-peek.patch",
+      "19-fullscreen-start-island.patch",
+      "23-yolo-oxid-dock-gap.patch",
+      "24-yolo-oxid-clock-compact.patch",
+      "25-player-process-tray.patch",
+      "26-player-process-tray-main.patch",
+      "27-tray-dedup-native-controls.patch"
+    ]
+  },
+  "rule": "core_candidates are reviewed for upstream PRs or a small bridge patch. personal_mods move to the yolo-layer and must not be replayed on every upstream rebase. A patch already present in upstream is skipped by Sync-Upstream.ps1."
+}

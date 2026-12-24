@@ -1,0 +1,933 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 9860e51..c3f0bb8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -311,6 +311,12 @@ dependencies = [
+  "hashbrown",
+ ]
+ 
++[[package]]
++name = "itoa"
++version = "1.0.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
++
+ [[package]]
+ name = "js-sys"
+ version = "0.3.107"
+@@ -623,6 +629,19 @@ dependencies = [
+  "syn 3.0.10",
+ ]
+ 
++[[package]]
++name = "serde_json"
++version = "1.0.157"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
++dependencies = [
++ "itoa",
++ "memchr",
++ "serde",
++ "serde_core",
++ "zmij",
++]
++
+ [[package]]
+ name = "serde_spanned"
+ version = "1.1.3"
+@@ -781,6 +800,7 @@ name = "topbar"
+ version = "0.1.0"
+ dependencies = [
+  "embed-resource",
++ "serde_json",
+  "windows",
+  "windows-sys",
+  "winrust-common",
+@@ -1125,6 +1145,12 @@ version = "0.6.8"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+ 
++[[package]]
++name = "zmij"
++version = "1.0.23"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
++
+ [[package]]
+ name = "zopfli"
+ version = "0.8.4"
+diff --git a/plugins/topbar/Cargo.toml b/plugins/topbar/Cargo.toml
+index 5101d51..16f5a22 100644
+--- a/plugins/topbar/Cargo.toml
++++ b/plugins/topbar/Cargo.toml
+@@ -9,6 +9,7 @@ winrust-common = { path = "../../common", features = ["audio"] }
+ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_NetworkManagement_WiFi", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemServices", "Win32_UI_Input_Ime"] }
+ # COM only where raw vtables would be long: master volume, .lnk targets, WMI
+ windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_System_Rpc", "Win32_System_Wmi", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_FileSystem", "Devices_Radios", "ApplicationModel", "UI_Notifications", "UI_Notifications_Management", "Foundation_Collections", "Media_Control", "Networking_Connectivity", "Networking_NetworkOperators"] }
++serde_json = "1"
+ 
+ [build-dependencies]
+ embed-resource = "3"
+diff --git a/plugins/topbar/src/island.rs b/plugins/topbar/src/island.rs
+index 3a90132..268de01 100644
+--- a/plugins/topbar/src/island.rs
++++ b/plugins/topbar/src/island.rs
+@@ -11,6 +11,7 @@
+ //! GDI+ draws the pill's anti-aliased outline as a mask, and the mask becomes the alpha, so the corners stay smooth at
+ //! any size (a window region would be jagged).
+ use super::*;
++pub(crate) mod personal;
+ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+ 
+ const CLASS: &str = "topbar_island";
+@@ -116,6 +117,14 @@ fn dims(s: Size, playing: bool, has_media: bool) -> (f32, f32) {
+         Size::Expanded if has_media => EXPANDED,
+         Size::Expanded => EXPANDED_IDLE,
+     };
++    let (w,h) = if personal::prefs().enabled {
++        match s {
++            Size::Expanded if has_media => (368.,152.),
++            Size::Compact if has_media => (252.,36.),
++            Size::Compact => (112.,34.),
++            _ => (w,h),
++        }
++    } else {(w,h)};
+     (w, h + if notch() { NOTCH_EXTRA } else { 0.0 })
+ }
+ 
+@@ -152,6 +161,10 @@ fn has_controls(h: i32) -> bool {
+     h - sc(38) - sc(40) / 2 >= sc(66) + if notch() { sc(4) } else { 0 }
+ }
+ 
++fn controls_visible(h:i32)->bool{
++    if personal::prefs().enabled {h>=sc(148)}else{has_controls(h)}
++}
++
+ fn hit(r: &RECT, x: i32, y: i32) -> bool {
+     x >= r.left && x < r.right && y >= r.top && y < r.bottom
+ }
+@@ -256,7 +269,8 @@ fn watch_media() {
+ 
+ /// One frame: the spring, the fade, the window's place, the drawing; returns whether anything still moves.
+ unsafe fn step() -> bool {
+-    let fs = fullscreen_app();
++    let prefs = personal::prefs();
++    let (fs, focus) = if prefs.enabled { personal::context() } else { (fullscreen_app(), false) };
+     let want_on = on() && !fs;
+     let m = media();
+     let playing = m.as_ref().is_some_and(|m| m.playing);
+@@ -270,6 +284,7 @@ unsafe fn step() -> bool {
+         s.track = title;
+         let keep_open = playing && !s.folded && crate::opt(Opt::IslandKeepOpen) != 0;
+         let size = target(s.hover, s.pinned || keep_open, s.folded, t < s.peek_until, slim_allowed(), playing);
++        let size = if prefs.enabled {personal::size(size, focus, s.hover, prefs.hover_only)} else { size };
+         let (tw, th) = dims(size, playing, m.is_some());
+         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
+         let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
+@@ -289,7 +304,7 @@ unsafe fn step() -> bool {
+             (s.w, s.h, s.vw, s.vh) = (tw, th, 0.0, 0.0);
+         }
+         // the equalizer moves while music plays in the compact size; an expanded island shows the play state instead
+-        let animating = !settled || (playing && size == Size::Compact && s.alpha > 0.0);
++        let animating = !settled || (playing && (prefs.enabled || size == Size::Compact) && s.alpha > 0.0);
+         (s.hwnd, animating)
+     });
+     let alpha = ST.with_borrow(|s| s.alpha);
+@@ -327,7 +342,9 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
+ 
+     // 1. the mask: the pill (or the notch, its top corners square under the screen edge) in white, anti-aliased
+     px.fill(0);
+-    let radius = (h as f32).min(sc(if notch() { 52 } else { 76 }) as f32); // corner diameter: a capsule while small, soft corners when open
++    let custom=personal::prefs().enabled;
++    let glass=custom && personal::prefs().glass;
++    let radius = (h as f32).min(sc(if notch() { 52 } else if glass { 56 } else { 76 }) as f32); // corner diameter: a capsule while small, soft corners when open
+     pill_mask(dc, w, h, radius, notch());
+     let mask: Vec<u8> = px.iter().map(|p| (p >> 8 & 0xFF) as u8).collect(); // green channel = coverage
+ 
+@@ -338,12 +355,17 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
+     let inset = sc(1).max(1) as f32;
+     let (iy, ih) = if notch() { (0.0, h as f32 - inset) } else { (inset, h as f32 - 2.0 * inset) };
+     gp_rounded(dc, inset, iy, w as f32 - 2.0 * inset, ih, (radius - 2.0 * inset).max(1.0), notch(), 0xFF00_0000 | dib(p.bg));
++    GdiFlush();
++    if glass {personal::surface(px,w,h,radius,!style().light());}
++    let surface=if custom {px.to_vec()}else{Vec::new()};
+     SetBkMode(dc, TRANSPARENT as i32);
+     let fonts = island_fonts();
+     let (white, dim, accent) = (p.text, p.dim, p.accent);
+     let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
+     let (time, _) = clock_texts();
+-    if h > sc(14) {
++    if custom && h>sc(14) && let Some(media)=m {
++        personal::paint(dc,w,h,media,&fonts,phase,hot,px,&surface);
++    } else if h > sc(14) {
+         if expanded_ish {
+             let y = |v: i32| top_pad + sc(v);
+             let (pct, ac) = BAT.get();
+@@ -416,9 +438,13 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
+     // 3. coverage -> premultiplied alpha; GDI left alpha 0 everywhere, so it is set from the mask alone
+     // Keep the rounded mask and fullscreen fade, but give controls a solid surface.
+     let opacity = if expanded_ish || ST.with_borrow(|s| s.hover) { 100 } else { i18n::style::bar_opacity() };
++    GdiFlush();
++    let opacity=if glass { 90 + ((lh-36.).clamp(0.,116.)*8./116.) as u8 } else {opacity};
+     let a_all = (alpha.clamp(0.0, 1.0) * 255.0 * opacity as f32 / 100.0) as u32;
+-    for (p, &c) in px.iter_mut().zip(mask.iter()) {
+-        let a = c as u32 * a_all / 255;
++    for (pixel,(p, &c)) in px.iter_mut().zip(mask.iter()).enumerate() {
++        let a = if glass && (*p & 0xffffff) != (surface[pixel] & 0xffffff) {
++            (c as f32 * alpha) as u32
++        } else {c as u32 * a_all / 255};
+         let (r, g, b) = ((*p >> 16 & 255) * a / 255, (*p >> 8 & 255) * a / 255, (*p & 255) * a / 255);
+         *p = a << 24 | r << 16 | g << 8 | b;
+     }
+@@ -565,7 +591,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+             // the hover follows the pointer itself: WM_MOUSELEAVE misses a pointer that leaves while the window shrinks
+             let over = pointer_in(h);
+             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
+-            let hot = over.filter(|_| has_controls(hh)).and_then(|(x, y)| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).map_or(-1, |i| i as i32);
++            let hot = over.filter(|_| controls_visible(hh)).and_then(|(x, y)| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).map_or(-1, |i| i as i32);
+             let changed = ST.with_borrow_mut(|s| {
+                 let hover = over.is_some() && s.alpha > 0.5;
+                 let c = s.hover != hover || s.hot != hot;
+@@ -617,7 +643,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+         WM_LBUTTONDOWN => {
+             let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16 & 0xFFFF) as i16 as i32);
+             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
+-            let button = (has_controls(hh) && media().is_some()).then(|| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).flatten();
++            let button = (controls_visible(hh) && media().is_some()).then(|| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).flatten();
+             match button {
+                 Some(i) => crate::quick::media(i as u8),
+                 None => ST.with_borrow_mut(|s| {
+diff --git a/plugins/topbar/src/island/personal/glass.rs b/plugins/topbar/src/island/personal/glass.rs
+new file mode 100644
+index 0000000..f28e71e
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/glass.rs
+@@ -0,0 +1,66 @@
++use std::cell::RefCell;
++
++// Frosted tint and a curved reflection at the lip. No desktop sampling or capture.
++pub fn surface(px: &mut [u32], w: i32, h: i32, radius: f32, dark: bool) {
++    type Layer = ((i32, i32, u32, bool), Vec<u32>);
++    thread_local! {static LAYER: RefCell<Option<Layer>>=const{RefCell::new(None)};}
++    let key = (w, h, radius.to_bits(), dark);
++    if LAYER.with_borrow(|layer| {
++        if let Some((_, saved)) = layer.as_ref().filter(|(k, _)| *k == key) {
++            px.copy_from_slice(saved);
++            true
++        } else {
++            false
++        }
++    }) {
++        return;
++    }
++    let (fw, fh) = (w as f32, h as f32);
++    let r = radius * 0.5;
++    let base = if dark {
++        [25.0, 30.0, 43.0]
++    } else {
++        [237.0, 245.0, 255.0]
++    };
++    for (y, row) in px.chunks_exact_mut(w as usize).enumerate() {
++        let v = (y as f32 + 0.5) / fh;
++        let iy = (y as f32 + 0.5 - fh * 0.5).abs() - (fh * 0.5 - r);
++        for (x, p) in row.iter_mut().enumerate() {
++            let u = (x as f32 + 0.5) / fw;
++            let ix = (x as f32 + 0.5 - fw * 0.5).abs() - (fw * 0.5 - r);
++            let edge = r - ix.max(0.0).hypot(iy.max(0.0)) - ix.max(iy).min(0.0);
++            let rim = (1.0 - edge / 2.1).clamp(0., 1.);
++            let shine = (1.0 - (u + v * 0.26 - 0.21).abs() * 2.8).max(0.);
++            let glow = (1.0 - v).powi(4) * (0.32 + 0.68 * shine) + 0.13 * shine;
++            let lift = if dark {
++                glow * 36.0 + rim * (88.0 - 56.0 * v)
++            } else {
++                glow * 21.0 + rim * (42.0 - 77.0 * v)
++            };
++            let tone =
++                |i: usize| (base[i] + lift - ((u - 0.5).abs() * v * 10.0)).clamp(0., 255.) as u32;
++            *p = (tone(0) << 16) | (tone(1) << 8) | tone(2);
++        }
++    }
++    LAYER.set(Some((key, px.to_vec())));
++}
++pub fn smooth(t: f32) -> f32 {
++    let t = t.clamp(0., 1.);
++    t * t * (3. - 2. * t)
++}
++pub fn blend(bg: u32, fg: u32, t: f32) -> u32 {
++    let weight = (255. * t) as u32;
++    let c = |s: u32| {
++        ((((bg >> s) & 255) * (255 - weight) + ((fg >> s) & 255) * weight + 127) / 255) << s
++    };
++    c(0) | c(8) | c(16)
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn crossfade_limits() {
++        assert_eq!(blend(0x123456, 0xfafafa, smooth(-1.)), 0x123456);
++        assert_eq!(blend(0x123456, 0xfafafa, smooth(2.)), 0xfafafa);
++    }
++}
+diff --git a/plugins/topbar/src/island/personal/lyrics.rs b/plugins/topbar/src/island/personal/lyrics.rs
+new file mode 100644
+index 0000000..419939b
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/lyrics.rs
+@@ -0,0 +1,238 @@
++//! Only QQ Music sessions may request remote lyrics. All I/O stays off the window thread.
++use super::Media;
++use std::{
++    io::{Read, Write},
++    path::{Path, PathBuf},
++    sync::Mutex,
++    time::Instant,
++};
++
++type Lines = Vec<(u64, String)>;
++struct Entry {
++    key: u64,
++    lines: Lines,
++    checked: Instant,
++    loading: bool,
++}
++static ACTIVE: Mutex<Option<Entry>> = Mutex::new(None);
++
++fn stamp(t: &str) -> Option<u64> {
++    let (m, s) = t.split_once(':')?;
++    let (s, ms) = s.split_once('.').unwrap_or((s, "0"));
++    let sec = s.parse::<u64>().ok()?;
++    let min = m.parse::<u64>().ok()?;
++    if min > 1440 || sec >= 60 || ms.len() > 3 || ms.is_empty() {
++        return None;
++    }
++    Some((min * 60 + sec) * 1000 + ms.parse::<u64>().ok()? * 10u64.pow(3 - ms.len() as u32))
++}
++fn parse(lrc: &str) -> Lines {
++    let mut out = vec![];
++    let mut offset = 0i64;
++    for line in lrc.trim_start_matches('\u{feff}').lines().take(6000) {
++        let mut rest = line.trim();
++        let mut stamps = Vec::new();
++        while let Some((tag, tail)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
++            if let Some(v) = tag.strip_prefix("offset:") {
++                offset = v.trim().parse::<i64>().unwrap_or(0).clamp(-60000, 60000);
++            }
++            if let Some(ms) = stamp(tag) {
++                stamps.push(ms)
++            }
++            rest = tail;
++        }
++        let text: String = rest.trim().chars().take(220).collect();
++        for t in stamps.into_iter().take(8) {
++            out.push((t, text.clone()));
++        }
++    }
++    for (t, _) in &mut out {
++        *t = t.saturating_add_signed(-offset);
++    }
++    out.sort_by_key(|x| x.0);
++    out.dedup_by_key(|x| x.0);
++    out
++}
++fn at(lines: &Lines, ms: u64) -> Option<String> {
++    let i = lines.partition_point(|v| v.0 <= ms).checked_sub(1)?;
++    let (t, line) = &lines[i];
++    (!line.is_empty() && ms - *t < 16000).then(|| line.clone())
++}
++fn safe(s: &str) -> String {
++    s.chars()
++        .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
++        .take(90)
++        .collect()
++}
++fn local(file: &Path) -> Option<Lines> {
++    let mut buf = String::new();
++    std::fs::File::open(file)
++        .ok()?
++        .take(512 * 1024)
++        .read_to_string(&mut buf)
++        .ok()?;
++    let l = parse(&buf);
++    (!l.is_empty()).then_some(l)
++}
++fn encode(s: &str) -> String {
++    s.bytes()
++        .map(|b| {
++            if b.is_ascii_alphanumeric() {
++                char::from(b).to_string()
++            } else {
++                format!("%{b:02X}")
++            }
++        })
++        .collect()
++}
++fn fetch(artist: &str, title: &str, seconds: f64) -> Option<String> {
++    use std::os::windows::process::CommandExt;
++    let url = format!(
++        "https://lrclib.net/api/search?artist_name={}&track_name={}",
++        encode(artist),
++        encode(title)
++    );
++    let res = std::process::Command::new(r"C:\Windows\System32\curl.exe")
++        .args([
++            "-q",
++            "--fail",
++            "--silent",
++            "--max-time",
++            "9",
++            "--max-filesize",
++            "2097152",
++            "-A",
++            "WinRustPersonalIsland/1.0",
++            &url,
++        ])
++        .creation_flags(0x08000000)
++        .output()
++        .ok()?;
++    if !res.status.success() {
++        return None;
++    }
++    let data: serde_json::Value = serde_json::from_slice(&res.stdout).ok()?;
++    data.as_array()?
++        .iter()
++        .filter_map(|v| {
++            let d = (v["duration"].as_f64()? - seconds).abs();
++            let l = v["syncedLyrics"].as_str()?;
++            (d <= 3.0
++                && v["artistName"]
++                    .as_str()?
++                    .trim()
++                    .eq_ignore_ascii_case(artist.trim())
++                && v["trackName"]
++                    .as_str()?
++                    .trim()
++                    .eq_ignore_ascii_case(title.trim())
++                && !l.is_empty())
++            .then_some((d, l))
++        })
++        .min_by(|a, b| a.0.total_cmp(&b.0))
++        .map(|x| x.1.to_string())
++}
++fn load(artist: &str, title: &str, duration: u64, online: bool) -> Lines {
++    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
++        return vec![];
++    };
++    let root = base.join(r"WinRust\Island");
++    let name = format!("{} - {}.lrc", safe(artist), safe(title));
++    let cache = root.join("Cache").join(format!(
++        "{}-{}s.lrc",
++        name.trim_end_matches(".lrc"),
++        duration / 1000
++    ));
++    let mut dirs = vec![root.join("Lyrics")];
++    if let Ok(paths) = std::fs::read_to_string(root.join("folders.txt")) {
++        dirs.extend(
++            paths
++                .lines()
++                .map(str::trim)
++                .filter(|s| s.as_bytes().get(1) == Some(&b':') && !s.starts_with('\\'))
++                .take(12)
++                .map(PathBuf::from),
++        );
++    }
++    for dir in dirs {
++        for file in [&name, &format!("{} - {}.lrc", safe(title), safe(artist))] {
++            if let Some(l) = local(&dir.join(file)) {
++                return l;
++            }
++        }
++    }
++    if let Some(l) = local(&cache) {
++        return l;
++    }
++    if !online
++        || duration == 0
++        || artist.is_empty()
++        || title.is_empty()
++        || artist.len() + title.len() > 512
++    {
++        return vec![];
++    }
++    let Some(raw) = fetch(artist, title, duration as f64 / 1000.0) else {
++        return vec![];
++    };
++    let l = parse(&raw);
++    if !l.is_empty() {
++        let _ = std::fs::create_dir_all(root.join("Cache"));
++        if let Ok(mut f) = std::fs::File::create_new(cache) {
++            let _ = f.write_all(raw.as_bytes());
++        }
++    }
++    l
++}
++
++pub(super) fn current(m: &Media) -> Option<String> {
++    let t = &m.track;
++    if !t.qq || t.total == 0 || m.title.is_empty() {
++        return None;
++    }
++    let key = crate::key_of((&m.title, &m.artist, t.total / 1000));
++    let mut slot = ACTIVE.lock().ok()?;
++    if let Some(e) = slot.as_ref().filter(|e| e.key == key) {
++        if e.loading || !e.lines.is_empty() || e.checked.elapsed().as_secs() < 300 {
++            return at(&e.lines, t.position(m.playing));
++        }
++    }
++    *slot = Some(Entry {
++        key,
++        lines: vec![],
++        checked: Instant::now(),
++        loading: true,
++    });
++    let (artist, title, duration) = (m.artist.clone(), m.title.clone(), t.total);
++    std::thread::spawn(move || {
++        let lines = load(&artist, &title, duration, super::prefs().online);
++        if let Ok(mut g) = ACTIVE.lock()
++            && let Some(entry) = g.as_mut().filter(|e| e.key == key)
++        {
++            entry.lines = lines;
++            entry.loading = false;
++        }
++    });
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn timestamps_and_seeking() {
++        let lines = parse(
++            "[offset:100]\n[00:01.2][00:03.000]one\n[00:02.04]two\n[00:04.0]\n[99:99]invalid",
++        );
++        assert_eq!(at(&lines, 1099), None);
++        assert_eq!(at(&lines, 1100).as_deref(), Some("one"));
++        assert_eq!(at(&lines, 2900).as_deref(), Some("one"));
++        assert_eq!(at(&lines, 1940).as_deref(), Some("two"));
++        assert_eq!(at(&lines, 4000), None);
++        assert_eq!(stamp("8888888888888888888:00"), None);
++    }
++    #[test]
++    fn local_paths_do_not_accept_separators() {
++        assert_eq!(safe("a/b:c\\d"), "abcd");
++    }
++}
+diff --git a/plugins/topbar/src/island/personal/mod.rs b/plugins/topbar/src/island/personal/mod.rs
+new file mode 100644
+index 0000000..47154b5
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/mod.rs
+@@ -0,0 +1,146 @@
++//! Local-only island profile. Host seam: session snapshot, size policy and paint pass.
++use super::*;
++use crate::quick::Media;
++use std::sync::OnceLock;
++mod glass;
++mod lyrics;
++mod player;
++
++pub struct Prefs {
++    pub enabled: bool,
++    pub online: bool,
++    pub lyrics: bool,
++    pub hover_only: bool,
++    pub glass: bool,
++}
++pub fn prefs() -> &'static Prefs {
++    static CONFIG: OnceLock<Prefs> = OnceLock::new();
++    CONFIG.get_or_init(|| {
++        let file = std::env::var_os("LOCALAPPDATA")
++            .map(PathBuf::from)
++            .unwrap_or_default()
++            .join(r"WinRust\Island\profile.ini");
++        let text = std::fs::read_to_string(file).unwrap_or_default();
++        let on = |key: &str| {
++            text.lines()
++                .any(|s| s.trim().split_once('=') == Some((key, "1")))
++        };
++        Prefs {
++            enabled: on("enabled"),
++            online: on("lrclib"),
++            lyrics: on("lyrics"),
++            hover_only: on("hover_only"),
++            glass: on("glass"),
++        }
++    })
++}
++
++#[derive(Clone, Default)]
++pub struct Track {
++    pub qq: bool,
++    pub total: u64,
++    position: u64,
++    tick: u64,
++}
++impl Track {
++    pub fn read(
++        s: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
++        playing: bool,
++    ) -> Self {
++        if !prefs().enabled {
++            return Self::default();
++        }
++        let qq = s
++            .SourceAppUserModelId()
++            .is_ok_and(|id| id.to_string().eq_ignore_ascii_case("QQMusic.exe"));
++        let mut t = Self {
++            qq,
++            ..Default::default()
++        };
++        if let Ok(line) = s.GetTimelineProperties() {
++            t.position = line
++                .Position()
++                .map_or(0, |v| v.Duration.max(0) as u64 / 10000);
++            t.total = line
++                .EndTime()
++                .map_or(0, |v| v.Duration.max(0) as u64 / 10000);
++            if playing && let Ok(last) = line.LastUpdatedTime() {
++                let utc = std::time::SystemTime::now()
++                    .duration_since(std::time::UNIX_EPOCH)
++                    .unwrap_or_default()
++                    .as_millis() as u64
++                    + 11644473600000;
++                let age = utc.saturating_sub(last.UniversalTime.max(0) as u64 / 10000);
++                if age < 60000 {
++                    t.position = t.position.saturating_add(age)
++                }
++            }
++            t.tick = now();
++        }
++        t
++    }
++    fn position(&self, playing: bool) -> u64 {
++        self.position
++            .saturating_add(if playing {
++                now().saturating_sub(self.tick)
++            } else {
++                0
++            })
++            .min(self.total)
++    }
++}
++
++// Exclusive games and presentations still own the screen. Maximized desktop apps
++// and borderless windows use the compact profile, including Codex in F11.
++pub unsafe fn context() -> (bool, bool) {
++    thread_local! {static LAST:Cell<(u64,bool,bool)>=const{Cell::new((0,false,false))};}
++    let (at, hide, focus) = LAST.get();
++    if now().saturating_sub(at) < 180 {
++        return (hide, focus);
++    }
++    let mut state = 0;
++    windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut state);
++    let fg = GetForegroundWindow();
++    let mut info: MONITORINFO = zeroed();
++    info.cbSize = size_of::<MONITORINFO>() as u32;
++    let mut rect: RECT = zeroed();
++    let foreground = !fg.is_null()
++        && fg != GetShellWindow()
++        && IsIconic(fg) == 0
++        && GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut info) != 0
++        && info.dwFlags & 1 != 0
++        && GetWindowRect(fg, &mut rect) != 0;
++    let m = info.rcMonitor;
++    let focus = foreground
++        && (IsZoomed(fg) != 0
++            || (rect.left <= m.left
++                && rect.top <= m.top
++                && rect.right >= m.right
++                && rect.bottom >= m.bottom));
++    let hide = matches!(state, 3 | 4);
++    LAST.set((now(), hide, focus));
++    (hide, focus)
++}
++
++pub fn size(normal: Size, focus: bool, hover: bool, always_hover: bool) -> Size {
++    if focus || always_hover {
++        if hover { Size::Expanded } else { Size::Compact }
++    } else {
++        normal
++    }
++}
++pub use glass::surface;
++pub(super) use player::paint;
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn fullscreen_is_hover_only_even_when_pinned_or_idle() {
++        for s in [Size::Expanded, Size::Slim, Size::Compact] {
++            assert_eq!(size(s, true, false, false), Size::Compact);
++            assert_eq!(size(s, true, true, false), Size::Expanded);
++            assert_eq!(size(s, false, false, false), s);
++            assert_eq!(size(s, false, false, true), Size::Compact);
++        }
++    }
++}
+diff --git a/plugins/topbar/src/island/personal/player.rs b/plugins/topbar/src/island/personal/player.rs
+new file mode 100644
+index 0000000..1eaad31
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/player.rs
+@@ -0,0 +1,250 @@
++use super::*;
++
++unsafe fn badge(dc: HDC, m: &Media, x: i32, y: i32, d: i32, fonts: &Fonts, accent: u32) {
++    let drawn = m.track.qq
++        && TAPPS.with_borrow(|apps| {
++            let Some(app) = apps
++                .iter()
++                .find(|a| a.key.eq_ignore_ascii_case("qqmusic.exe") && !a.icon.is_null())
++            else {
++                return false;
++            };
++            DrawIconEx(dc, x, y, app.icon, d, d, 0, null_mut(), DI_NORMAL) != 0
++        });
++    if drawn {
++        return;
++    }
++    if m.track.qq {
++        thread_local! {static QQ: Cell<HICON>=const{Cell::new(null_mut())};}
++        let icon = QQ.get();
++        let icon = if icon.is_null() {
++            let h = item_icon(
++                r"C:\Program Files (x86)\Tencent\QQMusic\QQMusic.exe",
++                sc(36),
++            );
++            QQ.set(h);
++            h
++        } else {
++            icon
++        };
++        if !icon.is_null() {
++            DrawIconEx(dc, x, y, icon, d, d, 0, null_mut(), DI_NORMAL);
++            return;
++        }
++    }
++    SelectObject(dc, fonts.art);
++    text(
++        dc,
++        "\u{EC4F}",
++        RECT {
++            left: x,
++            top: y,
++            right: x + d,
++            bottom: y + d,
++        },
++        accent,
++        DT_CENTER,
++    );
++}
++
++fn mmss(ms: u64) -> String {
++    format!("{}:{:02}", ms / 60000, ms / 1000 % 60)
++}
++
++// The small and large arrangements fade through the same surface as the spring moves.
++// Drawing and hit testing share the host's media_buttons geometry.
++pub(in crate::island) unsafe fn paint(
++    dc: HDC,
++    w: i32,
++    h: i32,
++    m: &Media,
++    fonts: &Fonts,
++    phase: f32,
++    hot: i32,
++    px: &mut [u32],
++    surface: &[u32],
++) {
++    let progress = ((h - sc(36)) as f32 / sc(116) as f32).clamp(0., 1.);
++    let large = progress > 0.42;
++    let opacity = if large {
++        glass::smooth((progress - 0.42) / 0.50)
++    } else {
++        1. - glass::smooth(progress / 0.42)
++    };
++    let dark = !style().light();
++    let (ink, dim, accent) = if dark {
++        (rgb(250, 251, 255), rgb(192, 204, 222), rgb(120, 200, 255))
++    } else {
++        (rgb(17, 29, 49), rgb(65, 83, 108), rgb(10, 94, 198))
++    };
++    let track = &m.track;
++    let line = if prefs().lyrics {
++        lyrics::current(m)
++    } else {
++        None
++    };
++    let mid = h / 2;
++    let title = if m.title.is_empty() { "♫" } else { &m.title };
++    let rect = |x: i32, y: i32, r: i32, b: i32| RECT {
++        left: sc(x),
++        top: sc(y),
++        right: w - sc(r),
++        bottom: sc(b),
++    };
++    if !large {
++        badge(dc, m, sc(11), mid - sc(10), sc(20), fonts, accent);
++        SelectObject(dc, fonts.semi);
++        text(
++            dc,
++            line.as_deref().unwrap_or(title),
++            RECT {
++                left: sc(39),
++                right: w - sc(39),
++                top: 0,
++                bottom: h,
++            },
++            ink,
++            DT_CENTER,
++        );
++        if m.playing {
++            equalizer(dc, w - sc(31), mid, phase, accent)
++        } else {
++            SelectObject(dc, fonts.glyph);
++            text(
++                dc,
++                "\u{E769}",
++                RECT {
++                    left: w - sc(34),
++                    right: w - sc(10),
++                    top: 0,
++                    bottom: h,
++                },
++                dim,
++                DT_CENTER,
++            )
++        }
++    } else {
++        let shift = sc(8) - ((1. - progress) * sc(8) as f32) as i32;
++        let top = sc(7) + shift;
++        badge(dc, m, sc(21), top, sc(36), fonts, accent);
++        SelectObject(dc, fonts.title);
++        text(
++            dc,
++            title,
++            RECT {
++                left: sc(68),
++                right: w - sc(55),
++                top: top - sc(2),
++                bottom: top + sc(19),
++            },
++            ink,
++            DT_LEFT,
++        );
++        SelectObject(dc, fonts.small);
++        text(
++            dc,
++            &m.artist,
++            RECT {
++                left: sc(68),
++                right: w - sc(55),
++                top: top + sc(19),
++                bottom: top + sc(37),
++            },
++            dim,
++            DT_LEFT,
++        );
++        if m.playing {
++            equalizer(dc, w - sc(41), top + sc(18), phase, accent)
++        }
++        let pos = track.position(m.playing);
++        if let Some(lyric) = line {
++            SelectObject(dc, fonts.semi);
++            text(dc, &lyric, rect(20, 55, 20, 81), ink, DT_CENTER);
++        } else {
++            SelectObject(dc, fonts.small);
++            let source = if track.qq { "QQ 音乐" } else { "♫" };
++            text(dc, source, rect(20, 55, 20, 81), dim, DT_CENTER);
++        }
++        if track.total > 0 {
++            let rail = rect(24, 85, 24, 88);
++            round_fill(dc, rail, mix(ink, pal().bg, 0.83), sc(3) as f32);
++            let len = ((rail.right - rail.left) as f64 * pos as f64 / track.total as f64) as i32;
++            if len > 0 {
++                round_fill(
++                    dc,
++                    RECT {
++                        right: rail.left + len,
++                        ..rail
++                    },
++                    accent,
++                    sc(3).min(len) as f32,
++                )
++            }
++        }
++        if h >= sc(148) {
++            let cy = h - sc(38);
++            SelectObject(dc, fonts.small);
++            if track.total > 0 {
++                text(
++                    dc,
++                    &mmss(pos),
++                    RECT {
++                        left: sc(24),
++                        top: cy - sc(11),
++                        right: w / 2 - sc(76),
++                        bottom: cy + sc(11),
++                    },
++                    dim,
++                    DT_LEFT,
++                );
++                text(
++                    dc,
++                    &mmss(track.total),
++                    RECT {
++                        left: w / 2 + sc(76),
++                        top: cy - sc(11),
++                        right: w - sc(24),
++                        bottom: cy + sc(11),
++                    },
++                    dim,
++                    DT_RIGHT,
++                );
++            }
++            SelectObject(dc, fonts.glyph);
++            for (i, r) in media_buttons(w, h).into_iter().enumerate() {
++                let hovered = hot == i as i32;
++                if i == 1 || hovered {
++                    round_fill(
++                        dc,
++                        r,
++                        if i == 1 {
++                            mix(ink, accent, if hovered { 0.62 } else { 0. })
++                        } else {
++                            mix(pal().bg, ink, 0.12)
++                        },
++                        (r.bottom - r.top) as f32,
++                    );
++                }
++                let symbol = match i {
++                    0 => "\u{E892}",
++                    2 => "\u{E893}",
++                    _ if m.playing => "\u{E769}",
++                    _ => "\u{E768}",
++                };
++                text(
++                    dc,
++                    symbol,
++                    r,
++                    if i == 1 { pal().bg } else { ink },
++                    DT_CENTER,
++                );
++            }
++        }
++    }
++    GdiFlush();
++    if opacity < 1. {
++        for (p, &bg) in px.iter_mut().zip(surface) {
++            *p = glass::blend(bg, *p, opacity);
++        }
++    }
++}
+diff --git a/plugins/topbar/src/quick.rs b/plugins/topbar/src/quick.rs
+index e5af20269d572f73695e8e9dee04b7f43647d409..44f783d9b4d145d0d0e638546cc8e62f7d532ae9 100644
+GIT binary patch
+delta 120
+zcmX@w!?>=Oaf5(~RzYc!LP=3#a<-L1a#3PQs+Cn{aZX}hij`GCYEf~1USf`wRR~C4
+nXEV1+8iyrOYOSn_QWH}&)QWW!3UU%FGxO3lbv75+T;&7+F_J3S
+
+delta 19
+bcmZ42%XqYhaf5)#W_y!Fj?K4hu5bbXPHqRd
+

@@ -1,0 +1,82 @@
+diff --git a/plugins/topbar/src/buttons.rs b/plugins/topbar/src/buttons.rs
+index a1309a4..b8f292e 100644
+--- a/plugins/topbar/src/buttons.rs
++++ b/plugins/topbar/src/buttons.rs
+@@ -506,7 +506,10 @@ pub(super) fn layout_for(w: i32, upper:bool) -> Layout {
+     let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
+     let wid = (sys.0 - widgets::width() - ime_width(), sys.0);
+     let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
+-    let apps = if menubar::on() && !upper { (end-menubar::drawer_width(),end) } else { apps };
++    // When the upper menu bar is enabled, the lower Dock still owns the
++    // right-hand system controls. Keep its drawer immediately to the left of
++    // the CPU, input, volume and clock cells instead of covering that area.
++    let apps = if menubar::on() && !upper { (wid.0-menubar::drawer_width(),wid.0) } else { apps };
+     let sl = i18n::style::start_left();
+     let btns_len = primary_n() as i32;
+     let lead = lead_keys().len() as i32;
+@@ -620,7 +623,7 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+     };
+     let first = || slot_key(0, lead_keys(), opt(Opt::StartFirst) != 0, sl);
+     if x >= l.apps.0 {
+-        return if menubar::on() {favorites::hit(&l,x)} else {status_hit(&l,x)};
++        return if menubar::on() && x < l.apps.1 { favorites::hit(&l,x) } else { status_hit(&l,x) };
+     }
+     if !l.btn_x.is_empty() {
+         let lead_n = l.lead + i32::from(!sl);
+diff --git a/plugins/topbar/src/menubar.rs b/plugins/topbar/src/menubar.rs
+index 2851a59..79f6bf8 100644
+--- a/plugins/topbar/src/menubar.rs
++++ b/plugins/topbar/src/menubar.rs
+@@ -115,6 +115,40 @@ pub(super) unsafe fn draw_drawer(dc: HDC, l: &Layout, mid: i32, hot: i32) {
+         }
+     });
+ }
++
++/// Draw the compact system area on the lower Dock when the macOS-style menu
++/// bar is enabled. The upper bar keeps the full tray, while the Dock exposes
++/// the controls people reach for most often at its far right.
++pub(super) unsafe fn draw_bottom_system(dc: HDC, l: &Layout, hot: i32, top: i32, bot: i32) {
++    let [f_txt, _, f_glyph, f_bold] = bar_fonts();
++    let mid = (top + bot) / 2;
++    widgets::paint(dc, l.wid.0, top, bot);
++
++    let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
++    let lang_width = sc(lang_slot());
++    glow(dc, LANG, hot == LANG, RECT { left: tb.left, top, right: tb.left + lang_width, bottom: bot }, pal().bg, pal().hover, sc(7));
++    SelectObject(dc, f_bold);
++    LANG_LABEL.with_borrow(|label| text(dc, label, RECT { left: tb.left, top, right: tb.left + lang_width, bottom: bot }, pal().text, DT_CENTER));
++
++    let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
++    let grp = RECT { left: tb.left + lang_width, top, right: tb.right, bottom: bot };
++    if tg > 0.01 || pg > 0.0 {
++        fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(7));
++    }
++    SelectObject(dc, f_glyph);
++    let (vol, muted) = VOL.get();
++    let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
++    let vx = tb.left + lang_width + sc(wifi_slot());
++    text(dc, vg, RECT { left: vx, top, right: vx + sc(volume_slot()), bottom: bot }, if muted { BAD } else { pal().text }, DT_CENTER);
++
++    let cb = RECT { left: l.clock.0, top, right: l.clock.1, bottom: bot };
++    glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(7));
++    let (tm, dt) = clock_texts();
++    SelectObject(dc, f_bold);
++    text(dc, &tm, RECT { left: cb.left, top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
++    SelectObject(dc, f_txt);
++    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: bot }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
++}
+ pub(super) unsafe fn prepare() {
+     if !dock_glass::selected() {
+         close();
+diff --git a/plugins/topbar/src/paint.rs b/plugins/topbar/src/paint.rs
+index 8a80c56..ceb5fce 100644
+--- a/plugins/topbar/src/paint.rs
++++ b/plugins/topbar/src/paint.rs
+@@ -627,6 +627,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
+ 
+     if menubar::on() {
+         menubar::draw_drawer(dc,&l,mid,hot);
++        menubar::draw_bottom_system(dc, &l, hot, top, bot);
+         break 'horiz;
+     }
+ 

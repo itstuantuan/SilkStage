@@ -1,0 +1,204 @@
+diff --git a/plugins/topbar/src/icon_contrast.rs b/plugins/topbar/src/icon_contrast.rs
+new file mode 100644
+index 0000000..cdb717c
+--- /dev/null
++++ b/plugins/topbar/src/icon_contrast.rs
+@@ -0,0 +1,101 @@
++use super::*;
++
++// Keep original handles owned by the app and tray caches. Only the temporary variants are ours.
++struct Variant(HICON);
++impl Drop for Variant {
++    fn drop(&mut self) {
++        if !self.0.is_null() { unsafe { DestroyIcon(self.0); } }
++    }
++}
++
++thread_local! {
++    static ICONS: RefCell<HashMap<(usize, i32, u32, u32), Variant>> = RefCell::new(HashMap::new());
++}
++
++// The DIB contains premultiplied BGRA. Ignore faint edges when deciding whether a glyph
++// disappears into its background. Never flatten a colourful logo or an opaque tile.
++fn adapt(pixels: &mut [u32], bg: u32, text: u32) -> bool {
++    let light = (bg & 255) * 299 + ((bg >> 8) & 255) * 587 + ((bg >> 16) & 255) * 114 >= 160_000;
++    let faint = |p: u32| {
++        let a = p >> 24;
++        let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
++        if light { r.min(g).min(b) * 100 >= a * 81 } else { r.max(g).max(b) * 100 <= a * 24 }
++    };
++    let mut ink = 0;
++    let mut lost = 0;
++    for &p in pixels.iter() {
++        if p >> 24 >= 96 {
++            ink += 1;
++            if faint(p) { lost += 1; }
++        }
++    }
++    if ink == 0 || lost * 100 < ink * 78 || ink * 100 > pixels.len() * 85 { return false; }
++    for p in pixels {
++        let a = *p >> 24;
++        if a != 0 && faint(*p) {
++            let channel = |shift: u32| (((text >> shift) & 255) * a + 127) / 255;
++            *p = (a << 24) | (channel(0) << 16) | (channel(8) << 8) | channel(16);
++        }
++    }
++    true
++}
++
++unsafe fn variant(icon: HICON, size: i32, bg: u32, text: u32) -> Variant {
++    let dc = CreateCompatibleDC(null_mut());
++    if dc.is_null() { return Variant(null_mut()); }
++    let (bmp, bits) = back_buffer(dc, size, size, true);
++    let mut result = null_mut();
++    if !bits.is_null() {
++        let n = (size * size) as usize;
++        bits.write_bytes(0, n);
++        let old = SelectObject(dc, bmp);
++        let ok = DrawIconEx(dc, 0, 0, icon, size, size, 0, null_mut(), DI_NORMAL);
++        GdiFlush();
++        SelectObject(dc, old);
++        if ok != 0 && adapt(std::slice::from_raw_parts_mut(bits, n), bg, text) {
++            let zeros = vec![0u16; ((size + 15) / 16 * size) as usize];
++            let mask = CreateBitmap(size, size, 1, 1, zeros.as_ptr().cast());
++            if !mask.is_null() {
++                let info = ICONINFO { fIcon: 1, hbmColor: bmp, hbmMask: mask, ..zeroed() };
++                result = CreateIconIndirect(&info);
++                DeleteObject(mask);
++            }
++        }
++    }
++    if !bmp.is_null() { DeleteObject(bmp); }
++    DeleteDC(dc);
++    Variant(result)
++}
++
++pub(super) unsafe fn draw(dc: HDC, x: i32, y: i32, icon: HICON, size: i32) {
++    if icon.is_null() || size <= 0 { return; }
++    let p = pal();
++    let alt = ICONS.with_borrow_mut(|cache| {
++        let key = (icon as usize, size, p.bg, p.text);
++        if cache.len() >= 512 && !cache.contains_key(&key) { cache.clear(); }
++        cache.entry(key).or_insert_with(|| variant(icon, size, p.bg, p.text)).0
++    });
++    DrawIconEx(dc, x, y, if alt.is_null() { icon } else { alt }, size, size, 0, null_mut(), DI_NORMAL);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn glyphs_follow_contrast_and_keep_alpha() {
++        let mut white = [0xffffffff, 0x80808080, 0, 0];
++        assert!(adapt(&mut white, 0xffffff, 0x302010));
++        assert_eq!(white, [0xff102030, 0x80081018, 0, 0]);
++        assert!(!adapt(&mut white, 0xffffff, 0x302010));
++        assert!(adapt(&mut white, 0x161616, 0xffffff));
++        assert_eq!(white[0], 0xffffffff);
++    }
++    #[test]
++    fn logos_and_tiles_are_preserved() {
++        for mut logo in [[0xff0088ff, 0xffffffff, 0, 0], [0xffffffff; 4], [0; 4]] {
++            let before = logo;
++            assert!(!adapt(&mut logo, 0xffffff, 0));
++            assert_eq!(before, logo);
++        }
++    }
++}
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index 1b18bad..8d9b563 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -20,6 +20,7 @@ extern crate winrust_common;
+ use winrust_common as i18n;
+ use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
+ mod clip;
++mod icon_contrast;
+ mod widgets; // the mods' widgets on the bar
+ mod hist;
+ mod fly;
+@@ -562,7 +563,7 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+                         // 16 logical px, the small-icon size apps make theirs for: any other size gets resampled and blurs
+                         let r = tray::overflow_icon_bounds(n, cols);
+                         let size = r.right - r.left;
+-                        DrawIconEx(dc, r.left, r.top, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
++                        icon_contrast::draw(dc, r.left, r.top, ti.icon, size);
+                     }
+                 }
+             });
+@@ -3188,7 +3189,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+             // changed size when the app opened")
+             let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.10 * tp)) as i32;
+             if !ic.is_null() {
+-                DrawIconEx(dc, cx - isz / 2, mid - isz / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
++                icon_contrast::draw(dc, cx - isz / 2, mid - isz / 2, ic, isz);
+             }
+             if !b.wins.is_empty() {
+                 // the running-app pill stands on the edge facing the screen's border
+@@ -3216,7 +3217,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+             if !ti.icon.is_null() {
+                 let r = tray::main_icon_bounds(cr, y);
+                 let size = r.right - r.left;
+-                DrawIconEx(dc, r.left, r.top, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
++                icon_contrast::draw(dc, r.left, r.top, ti.icon, size);
+             }
+         }
+     });
+@@ -3505,7 +3506,7 @@ unsafe fn paint(hwnd: HWND) {
+                 let isz = (icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12))) as f32 * (1.0 - 0.10 * tp)) as i32;
+                 let ix = x + sc(8);
+                 if !ic.is_null() {
+-                    DrawIconEx(dc, ix, mid - isz / 2 - sc(1) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
++                    icon_contrast::draw(dc, ix, mid - isz / 2 - sc(1) - (sc(1) as f32 * th) as i32, ic, isz);
+                 }
+                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
+                 let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
+@@ -3518,7 +3519,7 @@ unsafe fn paint(hwnd: HWND) {
+                 // squeezes a little on click, lifts a pixel on hover; the size itself never changes
+                 let isz = (icon_px().min(bw - sc(6)).min(bot - top - sc(4)) as f32 * (1.0 - 0.10 * tp)) as i32;
+                 if !ic.is_null() {
+-                    DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
++                    icon_contrast::draw(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz);
+                 }
+                 if !b.wins.is_empty() {
+                     let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
+@@ -3556,7 +3557,7 @@ unsafe fn paint(hwnd: HWND) {
+             if !ti.icon.is_null() {
+                 let r = tray::main_icon_bounds(cr, x);
+                 let size = r.right - r.left;
+-                DrawIconEx(dc, r.left, r.top, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
++                icon_contrast::draw(dc, r.left, r.top, ti.icon, size);
+             }
+         }
+     });
+diff --git a/plugins/topbar/src/second.rs b/plugins/topbar/src/second.rs
+index 048fc5b..a6f7890 100644
+--- a/plugins/topbar/src/second.rs
++++ b/plugins/topbar/src/second.rs
+@@ -359,7 +359,7 @@ unsafe fn paint(hwnd: HWND) {
+                 let isz = icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12)));
+                 let ix = x + sc(8);
+                 if !ic.is_null() {
+-                    DrawIconEx(dc, ix, mid - isz / 2 - sc(1), ic, isz, isz, 0, null_mut(), DI_NORMAL);
++                    icon_contrast::draw(dc, ix, mid - isz / 2 - sc(1), ic, isz);
+                 }
+                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
+                 let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
+@@ -370,7 +370,7 @@ unsafe fn paint(hwnd: HWND) {
+             } else {
+                 let isz = icon_px().min(bw - sc(6));
+                 if !ic.is_null() {
+-                    DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
++                    icon_contrast::draw(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz);
+                 }
+                 if !away && !b.wins.is_empty() {
+                     let pw = if act { sc(18) } else { sc(6) };
+@@ -397,7 +397,7 @@ unsafe fn paint(hwnd: HWND) {
+             }
+             let bounds = tray_icon_bounds(cr, kept.len(), k);
+             let size = bounds.right - bounds.left;
+-            DrawIconEx(dc, bounds.left, bounds.top, t[i].icon, size, size, 0, null_mut(), DI_NORMAL);
++            icon_contrast::draw(dc, bounds.left, bounds.top, t[i].icon, size);
+         }
+     });
+ 

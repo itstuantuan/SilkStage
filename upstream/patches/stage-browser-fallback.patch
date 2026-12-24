@@ -1,0 +1,263 @@
+diff --git a/stage_mgr_go/internal/app/app.go b/stage_mgr_go/internal/app/app.go
+index 734653c..b33f09f 100644
+--- a/stage_mgr_go/internal/app/app.go
++++ b/stage_mgr_go/internal/app/app.go
+@@ -287,6 +287,7 @@ func Start(o Options) *App {
+ 	a.settings = a.store.Load()
+ 	a.media.apply(a.settings)
+ 	a.grouping = a.settings.Clone()
++	a.cat.ParkedMinimized = a.park.MinimizedHome
+ 	a.cat.Splits = func(exe string) bool { return a.grouping.Splits(exe) }
+ 	// Windows a crashed run left off the desktop come back first.
+ 	logToFile(o.DataDir)
+@@ -389,8 +390,8 @@ func (a *App) stagedOn(w catalog.Window) *display {
+ 	return nil
+ }
+ 
+-// hidden reports whether a window is off the desktop: parked. Minimized
+-// windows are not listed at all, so they never reach here.
++// hidden reports whether a window is off the desktop: parked. Only our own fallback minimizes
++// stay in the catalog. A normal user minimize still leaves the strip.
+ func (a *App) hidden(w catalog.Window) bool { return a.park.IsParked(w.HWND) }
+ 
+ // groupsOf groups the windows of a display by app, in z-order.
+@@ -690,6 +691,9 @@ func (a *App) refresh() {
+ 	if len(a.queued) == 0 && a.restageNext() {
+ 		return
+ 	}
++	// Recheck before collecting escapes. Losing the original record here
++	// used to reset the retry budget on every periodic refresh.
++	a.correctBackground(a.windows)
+ 	a.reparkEscaped()
+ 	a.windows = a.cat.Windows()
+ 	if a.recoverMissedSwitch() {
+diff --git a/stage_mgr_go/internal/app/background.go b/stage_mgr_go/internal/app/background.go
+index f6f3ff6..9b0073d 100644
+--- a/stage_mgr_go/internal/app/background.go
++++ b/stage_mgr_go/internal/app/background.go
+@@ -21,7 +21,15 @@ func (a *App) correctBackground(windows []catalog.Window) {
+ 			continue
+ 		}
+ 		if pid, _ := winapi.ProcessID(w.HWND); pid == w.PID {
+-			a.park.CorrectMaximized(w.HWND)
++			if a.park.CorrectMaximized(w.HWND) {
++				// Location notifications can arrive during a flight or not at
++				// all. Check the current stage again, not the departure list.
++				after(180*time.Millisecond, func() {
++					if !a.busy() {
++						a.correctBackground(a.windows)
++					}
++				})
++			}
+ 		}
+ 	}
+ }
+diff --git a/stage_mgr_go/internal/catalog/catalog.go b/stage_mgr_go/internal/catalog/catalog.go
+index 9cc73f8..25bd1ff 100644
+--- a/stage_mgr_go/internal/catalog/catalog.go
++++ b/stage_mgr_go/internal/catalog/catalog.go
+@@ -88,6 +88,8 @@ type Catalog struct {
+ 	// Splits, when set, tells by its executable whether each window of an
+ 	// app goes on and off the stage on its own.
+ 	Splits func(exe string) bool
++	// Only windows minimized by parking keep their thumbnail and home.
++	ParkedMinimized func(winapi.HWND, uint32) (winapi.Rect, bool)
+ }
+ 
+ // New returns a catalog. STAGEMANAGER_APP_FILTER, a comma-separated list of
+@@ -172,10 +174,18 @@ func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, bool) {
+ 	}
+ 	// A minimized window belongs to the taskbar: leaving it out keeps an
+ 	// app the user minimized off the strip as well as off the stage.
++	pid, _ := winapi.ProcessID(h)
++	var parkedHome winapi.Rect
+ 	if winapi.IsIconic(h) {
+-		return Window{}, false
++		if floating || c.ParkedMinimized == nil {
++			return Window{}, false
++		}
++		var parked bool
++		parkedHome, parked = c.ParkedMinimized(h, pid)
++		if !parked {
++			return Window{}, false
++		}
+ 	}
+-	pid, _ := winapi.ProcessID(h)
+ 	if pid == 0 || pid == c.self {
+ 		return Window{}, false
+ 	}
+@@ -205,7 +215,11 @@ func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, bool) {
+ 		return Window{}, false
+ 	}
+ 	w := Window{HWND: h, Title: title, Foreground: h == fg}
+-	w.Rect, w.Frame = winapi.WindowRect(h), winapi.FrameBounds(h)
++	if !parkedHome.Empty() {
++		w.Rect, w.Frame = parkedHome, parkedHome
++	} else {
++		w.Rect, w.Frame = winapi.WindowRect(h), winapi.FrameBounds(h)
++	}
+ 	if w.Frame.W() < 40 || w.Frame.H() < 30 {
+ 		return Window{}, false
+ 	}
+diff --git a/stage_mgr_go/internal/parking/parking.go b/stage_mgr_go/internal/parking/parking.go
+index 65c9d9b..5d2ba6e 100644
+--- a/stage_mgr_go/internal/parking/parking.go
++++ b/stage_mgr_go/internal/parking/parking.go
+@@ -62,8 +62,9 @@ type parked struct {
+ 	Spot        winapi.Point // where it waits
+ 	Owner       winapi.HWND  // the window it went with, for a dialog
+ 	At          time.Time
+-	retriedZoom bool // bound the immediate retry even if an app insists on snapping back
+-	retriedEdge bool // at most one correction per parking cycle
++	browserPID  uint32 // identity before a managed browser is minimized
++	retriedZoom bool   // bound the immediate retry even if an app insists on snapping back
++	retriedEdge bool   // at most one correction per parking cycle
+ }
+ 
+ // Service parks and unparks windows. Use it from one goroutine.
+@@ -178,8 +179,8 @@ func (s *Service) unpark(h winapi.HWND) bool {
+ 	}
+ 	homes := s.homes(h)
+ 	for w, p := range homes {
++		s.returnWindow(w, p)
+ 		delete(s.parked, w)
+-		s.sendHome(w, p)
+ 	}
+ 	// A dialog opened while its owner was parked was placed next to the
+ 	// parked window: bring it along by the same distance.
+@@ -429,7 +430,7 @@ func (s *Service) Rehome(h winapi.HWND, home winapi.Rect) {
+ // is, so one off the desktop would show nothing.
+ func (s *Service) Lift(h winapi.HWND) {
+ 	for w, to := range s.homes(h) {
+-		if s.lifted[w] {
++		if s.lifted[w] || s.parked[w].browserPID != 0 {
+ 			continue
+ 		}
+ 		land(w, to)
+@@ -469,7 +470,7 @@ func (s *Service) RestoreAll() {
+ 	}
+ 	for h, p := range to {
+ 		if winapi.IsWindow(h) {
+-			s.sendHome(h, p)
++			s.returnWindow(h, p)
+ 			winapi.Redraw(h)
+ 		}
+ 	}
+@@ -478,17 +479,56 @@ func (s *Service) RestoreAll() {
+ 	s.save()
+ }
+ 
++// MinimizedHome keeps the strip entry for our own fallback only.
++func (s *Service) MinimizedHome(h winapi.HWND, pid uint32) (winapi.Rect, bool) {
++	p, ok := s.parked[h]
++	return p.Home, ok && pid != 0 && p.browserPID == pid
++}
++
++func (s *Service) returnWindow(h winapi.HWND, to winapi.Point) {
++	if p := s.parked[h]; p.browserPID != 0 {
++		// The fallback minimizes only after the browser has snapped home.
++		// Leave its normal placement and restore-to-maximized flag intact.
++		if pid, _ := winapi.ProcessID(h); pid == p.browserPID {
++			winapi.ShowNoActivate(h)
++		}
++		return
++	}
++	s.sendHome(h, to)
++}
++
++func browserFallback(exe string, elapsed time.Duration, home, live winapi.Rect) bool {
++	name := filepath.Base(exe)
++	return (strings.EqualFold(name, "chrome.exe") || strings.EqualFold(name, "msedge.exe")) &&
++		elapsed >= 120*time.Millisecond && home.Intersects(live) &&
++		winapi.MonitorFromRect(home) == winapi.MonitorFromRect(live)
++}
++
+ // CorrectMaximized closes the gap before CollectEscaped can safely run.
+ // Reuse the original spot and home: a browser may have just snapped to a
+ // different monitor. One retry per departure, never during a peek or return.
+ func (s *Service) CorrectMaximized(h winapi.HWND) bool {
+ 	p, ok := s.parked[h]
+-	if !ok || s.closed || s.lifted[h] || p.Owner != 0 || p.retriedZoom ||
++	if !ok || s.closed || s.lifted[h] || p.Owner != 0 || p.browserPID != 0 ||
+ 		!winapi.IsWindowVisible(h) || winapi.IsIconic(h) || !winapi.IsZoomed(h) ||
+ 		winapi.ClassName(h) != "Chrome_WidgetWin_1" || !winapi.OnAnyMonitor(winapi.WindowRect(h)) ||
+ 		catalog.RootOwner(winapi.Foreground()) == h {
+ 		return false
+ 	}
++	if p.retriedZoom {
++		pid, _ := winapi.ProcessID(h)
++		if pid == 0 || !browserFallback(winapi.ProcessPath(pid), time.Since(p.At), p.Home, winapi.WindowRect(h)) ||
++			catalog.RootOwner(winapi.Foreground()) == h {
++			return false
++		}
++		// Native minimize is the bounded fallback for a *second* snap back.
++		// Mark it first so the minimize hook never starts another flight.
++		p.browserPID = pid
++		p.At = time.Now()
++		s.parked[h] = p
++		winapi.Minimize(h)
++		return false
++	}
+ 	// Bypass a second WM_WINDOWPOSCHANGING clamp on this retry only.
+ 	p.retriedZoom = true
+ 	s.parked[h] = p
+@@ -501,6 +541,11 @@ func (s *Service) CorrectMaximized(h winapi.HWND) bool {
+ 	return true
+ }
+ 
++func sameBrowser(h winapi.HWND, pid uint32) bool {
++	current, _ := winapi.ProcessID(h)
++	return current == pid && winapi.ClassName(h) == "Chrome_WidgetWin_1"
++}
++
+ // CollectEscaped forgets windows that closed and returns the parked
+ // windows something else moved back onto the desktop, as Windows does when
+ // it re-maximizes windows after the work area changes.
+@@ -508,7 +553,7 @@ func (s *Service) CollectEscaped() []winapi.HWND {
+ 	var escaped []winapi.HWND
+ 	changed := false
+ 	for h, p := range s.parked {
+-		if !winapi.IsWindow(h) {
++		if !winapi.IsWindow(h) || (p.browserPID != 0 && !sameBrowser(h, p.browserPID)) {
+ 			delete(s.parked, h)
+ 			changed = true
+ 			continue
+diff --git a/stage_mgr_go/internal/parking/parking_test.go b/stage_mgr_go/internal/parking/parking_test.go
+index 3deda50..909a934 100644
+--- a/stage_mgr_go/internal/parking/parking_test.go
++++ b/stage_mgr_go/internal/parking/parking_test.go
+@@ -200,3 +200,34 @@ func hiddenWindow(t *testing.T) winapi.HWND {
+ func destroyWindow(h winapi.HWND) {
+ 	syscall.NewLazyDLL("user32.dll").NewProc("DestroyWindow").Call(uintptr(h))
+ }
++
++func TestEscapedBrowserFallback(t *testing.T) {
++	home := winapi.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080}
++	for _, c := range []struct {
++		exe  string
++		ms   int
++		live winapi.Rect
++		want bool
++	}{
++		{"chrome.exe", 180, home, true}, {"MsEdge.EXE", 180, home, true},
++		{"ChatGPT.exe", 180, home, false}, {"chrome.exe", 65, home, false},
++		{"chrome.exe", 180, home.Offset(-2200, 0), false},
++	} {
++		if browserFallback(c.exe, time.Duration(c.ms)*time.Millisecond, home, c.live) != c.want {
++			t.Errorf("fallback %v", c)
++		}
++	}
++	s := New(t.TempDir())
++	s.parked[12] = parked{browserPID: 99, Home: home}
++	if r, ok := s.MinimizedHome(12, 99); !ok || r != home {
++		t.Error("lost fallback window")
++	}
++	for _, pid := range []uint32{0, 45} {
++		if _, ok := s.MinimizedHome(12, pid); ok {
++			t.Error("reused handle")
++		}
++	}
++	if _, ok := s.MinimizedHome(11, 99); ok {
++		t.Error("ordinary minimize listed")
++	}
++}

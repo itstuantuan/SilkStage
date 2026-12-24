@@ -1,0 +1,181 @@
+diff --git a/plugins/topbar/src/dock_glass.rs b/plugins/topbar/src/dock_glass.rs
+index 29d1867..618218b 100644
+--- a/plugins/topbar/src/dock_glass.rs
++++ b/plugins/topbar/src/dock_glass.rs
+@@ -72,3 +72,49 @@ fn capsule_keeps_the_center_and_clears_the_corners() {
+         }
+     }
+ }
++
++thread_local! {
++    static CONTENT: Cell<i32> = const { Cell::new(0) };
++}
++
++pub(super) fn width(screen: i32) -> i32 {
++    CONTENT.get().clamp(1, screen.max(1))
++}
++
++fn fit(screen: i32, fixed: i32, slots: i32, pitch: i32, gap: i32) -> i32 {
++    (fixed + slots.max(1) * (pitch + gap) - gap).min(screen)
++}
++
++// Measure outside the animation and mouse paths. layout() accounts for the
++// current tray selection, widgets, language, power, battery and clock.
++pub(super) unsafe fn measure() -> bool {
++    if !dock() {
++        CONTENT.set(0);
++        return false;
++    }
++    let screen = GetSystemMetrics(SM_CXSCREEN);
++    let l = layout(screen);
++    let right = screen - l.apps.0;
++    let gear = if opt(Opt::NoGear) == 0 {
++        sc(GEAR_X.1 + 6)
++    } else {
++        0
++    };
++    let n = primary_n() as i32 + l.lead;
++    let pitch = icon_px() + 2 * sc(8);
++    let fixed = right + gear + sc(18) + sc(8);
++    let mut w = fit(screen, fixed, n, pitch, l.gap);
++    if show_labels() {
++        let extra: i32 = l.btn_w.iter().map(|&bw| (bw - pitch).max(0)).sum();
++        w = (w + extra).min(screen);
++    }
++    CONTENT.replace(w) != w
++}
++
++#[test]
++fn dock_grows_one_slot_at_a_time() {
++    assert_eq!(fit(2560, 360, 14, 40, 4), 972);
++    assert_eq!(fit(2560, 360, 15, 40, 4), 1016);
++    assert_eq!(fit(900, 360, 15, 40, 4), 900);
++    assert_eq!(fit(2560, 384, 14, 40, 4), 996);
++}
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index cfe527c..6761909 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -111,7 +111,7 @@ fn dock_gap() -> i32 {
+ unsafe fn bar_x_w() -> (i32, i32) {
+     let cx = GetSystemMetrics(SM_CXSCREEN);
+     if dock() {
+-        let w = (cx * 78 / 100).max(sc(720)).min(cx);
++        let w = dock_glass::width(cx);
+         ((cx - w) / 2, w)
+     } else {
+         (0, cx)
+@@ -1109,7 +1109,8 @@ unsafe fn hide_taskbar_if_shown() {
+ 
+ /// Reserves a strip on the bar's screen edge so maximized windows stay clear of it.
+ unsafe fn place(hwnd: HWND) {
+-    apply_opacity(hwnd);
++    dock_glass::measure();
++    layer(hwnd, dock() || bar_alpha() < 255);
+     let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+     let mut ab: APPBARDATA = zeroed();
+     ab.cbSize = size_of::<APPBARDATA>() as u32;
+@@ -1145,11 +1146,12 @@ unsafe fn place(hwnd: HWND) {
+     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
+     set_work_area(work);
+     let (x, w) = bar_x_w();
+-    // the dock has rounded corners, the other styles are a plain strip. DWM smooths them; a window region is a 1-bit mask
+-    // and left a staircase (#349), so the pill is only for Windows 10, which has no DWM rounding.
+-    let corner: i32 = if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: round / default
+-    let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
+-    SetWindowRgn(hwnd, if dock() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
++    // The alpha mask owns the outline. A second DWM frame leaves rectangular corners.
++    let corner: i32 = if dock() { 1 } else { 0 };
++    let border: u32 = if dock() { 0xfffffffe } else { 0xffffffff };
++    DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4);
++    DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4);
++    SetWindowRgn(hwnd, null_mut(), 1);
+     if vert() {
+         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
+     } else {
+@@ -3087,6 +3089,11 @@ thread_local! {
+ 
+ /// Repaints (GDI+, the costly part) only when something shown changed; `tick`: every 10th tick anyway as a safety net.
+ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
++    if dock_glass::measure() {
++        let (x, w) = bar_x_w();
++        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h(), SWP_NOACTIVATE | SWP_NOZORDER);
++        InvalidateRect(hwnd, null(), 0);
++    }
+     let (last, quiet) = SIG.get();
+     let s = view_sig();
+     if s != last || (tick && quiet >= 10) {
+@@ -3448,7 +3455,7 @@ unsafe fn paint(hwnd: HWND) {
+     BUSY.set(false);
+     let alpha = bar_alpha();
+     let dc = CreateCompatibleDC(wdc);
+-    let (bmp, bits) = back_buffer(wdc, cr.right, h, alpha < 255);
++    let (bmp, bits) = back_buffer(wdc, cr.right, h, dock() || alpha < 255);
+     let old = SelectObject(dc, bmp);
+     // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
+     BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+@@ -5007,6 +5014,7 @@ fn main() {
+         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
+         SetTimer(hwnd, LANG_TIMER, 80, None); // Shift can change IME mode without changing the layout or focus
+         BAR.store(hwnd as isize, Relaxed);
++        repaint_if_changed(hwnd, false);
+         hist::init(hwnd);
+         island::update(); // the Dynamic Island, when it is switched on
+         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
+diff --git a/plugins/topbar/src/settings.rs b/plugins/topbar/src/settings.rs
+index 57c6ef1..2cc20f9 100644
+--- a/plugins/topbar/src/settings.rs
++++ b/plugins/topbar/src/settings.rs
+@@ -154,7 +154,7 @@ pub(crate) unsafe fn relook(moved: bool) {
+ 
+ /// Bar transparency. Below 100 % only the background fades: the bar is then drawn with per-pixel alpha (see `present`).
+ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
+-    layer(hwnd, i18n::style::bar_opacity() < 100);
++    layer(hwnd, i18n::style::bar_opacity() < 100 || (dock() && hwnd == BAR.load(Relaxed) as HWND));
+ }
+ 
+ fn pct(v: impl std::fmt::Display) -> String {
+diff --git a/plugins/topbar/src/tray.rs b/plugins/topbar/src/tray.rs
+index 8df0ce8..36eb004 100644
+--- a/plugins/topbar/src/tray.rs
++++ b/plugins/topbar/src/tray.rs
+@@ -306,7 +306,17 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
+ pub(crate) fn bar_idx() -> Vec<usize> {
+     let shown = SHOWN.with_borrow(|s| s.clone());
+     let all = i18n::style::tray_all();
+-    TAPPS.with_borrow(|t| t.iter().enumerate().filter(|(_, x)| !x.hidden && (all || shown.as_ref().is_some_and(|s| s.contains(&x.key)))).map(|(i, _)| i).collect())
++    TAPPS.with_borrow(|t| {
++        let pins = shown.as_deref().unwrap_or_default();
++        let mut slots: Vec<_> = t.iter().enumerate()
++            .filter(|(_, icon)| !icon.hidden && (all || pins.contains(&icon.key)))
++            .map(|(i, _)| i).collect();
++        // Keep direct actions in preference order across restarts.
++        if !all {
++            slots.sort_by_key(|&i| pins.iter().position(|key| *key == t[i].key));
++        }
++        slots
++    })
+ }
+ 
+ /// Windows 11 keeps a "show on the taskbar" choice per icon (Settings, Personalization, Taskbar, other system tray icons):
+@@ -363,6 +373,20 @@ pub(crate) fn toggle_shown(key: &str) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn personal_tray_separates_direct_actions_from_background() {
++        let icon = |key: &str, hidden| TIcon { hwnd: null_mut(), uid: 0, guid: [0; 16],
++            icon: null_mut(), cb: 0, ver: 0, hidden, tip: String::new(), key: key.into() };
++        TAPPS.set(vec![icon("agent", false), icon("hidden", true), icon("background", false), icon("drawer", false)]);
++        SHOWN.set(Some(vec!["drawer".into(), "hidden".into(), "agent".into()]));
++        if !i18n::style::tray_all() {
++            assert_eq!(bar_idx(), vec![3, 0]);
++            assert_eq!(over_idx(), vec![2]);
++        }
++        SHOWN.set(None);
++        TAPPS.set(Vec::new());
++    }
++
+     #[test]
+     fn flip_shown_adds_and_removes() {
+         let mut v = vec!["a.exe".into(), "b.exe".into()];

@@ -1,0 +1,227 @@
+diff --git a/common/src/style.rs b/common/src/style.rs
+index 3fd66ee..e0795df 100644
+--- a/common/src/style.rs
++++ b/common/src/style.rs
+@@ -1,4 +1,4 @@
+-//! The UI style shared by the WinRust programs: %ProgramData%\WinRust\style.txt holds its name (the topbar settings window writes it).
++//! The UI style shared by the WinRust programs: %LOCALAPPDATA%\YoloDesktop\WinRust\style.txt holds its name (the topbar settings window writes it).
+ //! Programs re-read it at most once a second and repaint at once on the broadcast `set_style` sends (`msg()`).
+ use std::{
+     path::PathBuf,
+@@ -175,7 +175,7 @@ pub fn set_autohide_mode(m: AutoHide) {
+ }
+ 
+ fn floating_file() -> Option<PathBuf> {
+-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("floating.txt"))
++    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("YoloDesktop").join("WinRust").join("floating.txt"))
+ }
+ 
+ static FLOATING: AtomicU8 = AtomicU8::new(0);
+@@ -225,7 +225,7 @@ pub fn set_align_left(on: bool) {
+     }
+ }
+ 
+-/// A 0/1 switch in %ProgramData%\WinRust\<file>, read again at most once a second. No file = the caller's default.
++/// A 0/1 switch in %LOCALAPPDATA%\YoloDesktop\WinRust\<file>, read again at most once a second. No file = the caller's default.
+ struct Flag {
+     file: &'static str,
+     val: AtomicU8, // 0 off, 1 on, MAX not read yet
+@@ -345,7 +345,7 @@ fn side_code(s: Side) -> u8 {
+     }
+ }
+ 
+-/// The bar's edge (bottom unless %ProgramData%\WinRust\side.txt names another edge). Re-read once a second.
++/// The bar's edge (bottom unless %LOCALAPPDATA%\YoloDesktop\WinRust\side.txt names another edge). Re-read once a second.
+ pub fn side() -> Side {
+     if now_ms().saturating_sub(SIDE_AT.load(Relaxed)) > 1000 {
+         let s = side_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(Side::Bottom, |s| Side::parse(&s));
+@@ -464,7 +464,7 @@ fn custom_pal(base: &Pal, o: [u32; 7]) -> Pal {
+ }
+ 
+ /// Names of the colours the user can set, in the order of `Pal`'s fields (bg, line, hover, active, accent, text, dim).
+-/// The macOS style's own settings, from %ProgramData%\WinRust\glass.txt (`name=value` lines, written by the Glass
++/// The macOS style's own settings, from %LOCALAPPDATA%\YoloDesktop\WinRust\glass.txt (`name=value` lines, written by the Glass
+ /// settings app). Re-read once a second, like colors.txt.
+ #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+ pub struct GlassCfg {
+@@ -584,12 +584,12 @@ pub fn nearest_size(sizes: &[u8], v: f32) -> usize {
+ }
+ 
+ pub fn glass_file() -> Option<PathBuf> {
+-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("glass.txt"))
++    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("YoloDesktop").join("WinRust").join("glass.txt"))
+ }
+ 
+-/// %ProgramData%\WinRust\oxid-welcome.txt: the welcome page of Oxid's settings has been shown.
++/// %LOCALAPPDATA%\YoloDesktop\WinRust\oxid-welcome.txt: the welcome page of Oxid's settings has been shown.
+ pub fn welcome_file() -> Option<PathBuf> {
+-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("oxid-welcome.txt"))
++    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("YoloDesktop").join("WinRust").join("oxid-welcome.txt"))
+ }
+ 
+ /// A first install: the welcome page was never shown and nothing has been chosen yet. Settings from before the page
+@@ -652,7 +652,7 @@ pub fn glass_text(c: &GlassCfg) -> String {
+     )
+ }
+ 
+-/// The apps (exe file names, lower case) that do the opposite of `GlassCfg::fill`: %ProgramData%\WinRust\dock-apps.txt,
++/// The apps (exe file names, lower case) that do the opposite of `GlassCfg::fill`: %LOCALAPPDATA%\YoloDesktop\WinRust\dock-apps.txt,
+ /// one a line. Re-read once a second.
+ pub fn dock_apps() -> Vec<String> {
+     static LIST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+@@ -685,7 +685,7 @@ pub fn set_dock_seen(apps: &[(String, String)]) {
+ }
+ 
+ fn dock_file(name: &str) -> Option<PathBuf> {
+-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join(name))
++    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("YoloDesktop").join("WinRust").join(name))
+ }
+ 
+ static GLASS: std::sync::Mutex<GlassCfg> = std::sync::Mutex::new(GLASS_DEFAULT);
+@@ -824,7 +824,7 @@ pub fn set_bar_opacity(v: u8) {
+ }
+ 
+ /// A saved look (a "template"): the style, the user's colours and the bar's opacity. One per line of
+-/// %ProgramData%\WinRust\themes.txt: `name<TAB>style<TAB>opacity<TAB>bg=RRGGBB;text=RRGGBB;`.
++/// %LOCALAPPDATA%\YoloDesktop\WinRust\themes.txt: `name<TAB>style<TAB>opacity<TAB>bg=RRGGBB;text=RRGGBB;`.
+ #[derive(Clone, PartialEq, Debug)]
+ pub struct Theme {
+     pub name: String,
+diff --git a/plugins/oxid-settings/src/main.rs b/plugins/oxid-settings/src/main.rs
+index cbaf029..4c8b960 100644
+--- a/plugins/oxid-settings/src/main.rs
++++ b/plugins/oxid-settings/src/main.rs
+@@ -1,6 +1,6 @@
+ //! Oxid's settings: a Liquid Glass dock for WinRust. Drawn with rust-glass over the user's wallpaper.
+ //!
+-//! Every change is written at once to %ProgramData%\WinRust (glass.txt, icon-size.txt and the accent in colors.txt);
++//! Every change is written at once to %LOCALAPPDATA%\YoloDesktop\WinRust (glass.txt, icon-size.txt and the accent in colors.txt);
+ //! the bar re-reads those files every second and repaints, so the dock changes while the slider moves.
+ //!
+ //!   oxid-settings --welcome             opens on the welcome page (the bar does this once, after a first install)
+@@ -57,7 +57,7 @@ fn hex(c: u32) -> Color {
+ }
+ 
+ fn colors_path() -> Option<std::path::PathBuf> {
+-    std::env::var_os("ProgramData").map(|p| std::path::PathBuf::from(p).join("WinRust").join("colors.txt"))
++    std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("YoloDesktop").join("WinRust").join("colors.txt"))
+ }
+ 
+ /// The accent now in colors.txt, as an index into ACCENTS (blue when unset or another colour).
+diff --git a/plugins/topbar/src/buttons.rs b/plugins/topbar/src/buttons.rs
+index cc8ebdb..2d9bcef 100644
+--- a/plugins/topbar/src/buttons.rs
++++ b/plugins/topbar/src/buttons.rs
+@@ -482,7 +482,8 @@ pub(super) fn layout(w: i32) -> Layout {
+         let bell = if mac::bell_w() > 0 { mac::bell_w() + g } else { 0 }; // the bell stands between them and the clock
+         let power = (clock.0 - g - bell - sc(32) * power_keys().len() as i32, clock.0 - g - bell);
+         let sys = (power.0 - sys_w(), power.0);
+-        let wid = (sys.0 - g - widgets::width(), sys.0 - g);
++        let right = sys.0 - g - ime_width();
++        let wid = (right - widgets::width(), right);
+         let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
+         let start_w = mac::cell();
+         let n = primary_n() as i32;
+diff --git a/plugins/topbar/src/fly/menus.rs b/plugins/topbar/src/fly/menus.rs
+index 896f5a1..cb51d31 100644
+--- a/plugins/topbar/src/fly/menus.rs
++++ b/plugins/topbar/src/fly/menus.rs
+@@ -146,12 +146,23 @@ pub fn context_menu(x: i32) {
+     if !crate::mac() {
+         // one click steps the bar through 100 / 85 / 70 / 55 / 40 %, no need to open the settings (the glass has its own)
+         items.insert(items.len() - 1, MItem::new(tf!("Прозрачность панели: {} % (сменить)", "Bar opacity: {} % (next)", ja: "バーの不透明度: {} % (次へ)", pt: "Opacidade da barra: {} % (próxima)", zh: "任务栏不透明度：{} %（切换）", op)));
+-        ids.insert(ids.len() - 1, 6);
++        ids.insert(ids.len() - 1, 52);
+     }
+     if glass.is_some() {
+         items.insert(5, MItem::new(t!("Настройки Oxid", "Oxid settings", ja: "Oxid の設定", pt: "Configurações do Oxid", zh: "Oxid 设置")));
+         ids.insert(5, 50);
+     }
++    // Switch the local preview without closing the bar or resetting either theme.
++    let pair = crate::appdata_file("capsule-looks.txt");
++    if crate::mac() && pair.is_file() || !crate::mac() && i18n::style::following_windows() {
++        let label = if crate::mac() {
++            t!("Вернуть капсулу", "Restore capsule", zh: "切回悬浮胶囊")
++        } else {
++            t!("Попробовать Oxid", "Try Oxid", zh: "切换到 Oxid 液态玻璃")
++        };
++        items.insert(5, MItem::new(label));
++        ids.insert(5, 51);
++    }
+     if pu {
+         items.insert(items.len() - 1, MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）", es: "Quitar la basura de Windows (irreversible)", de: "Windows-Ballast entfernen (nicht umkehrbar)", fr: "Supprimer les éléments superflus de Windows (irréversible)", tr: "Windows kalıntılarını sil (geri alınamaz)", tw: "清除 Windows 垃圾檔案（無法復原）")).danger());
+         ids.insert(ids.len() - 1, 99);
+@@ -159,7 +170,20 @@ pub fn context_menu(x: i32) {
+     menu(x, None, items, move |i| unsafe {
+         let i = ids.get(i).copied().unwrap_or(usize::MAX);
+         match i {
+-            6 => {
++            51 => {
++                use i18n::style as st;
++                if crate::mac() {
++                    let Ok(text) = std::fs::read_to_string(&pair) else { return };
++                    let (Some(light), Some(dark)) = (text.lines().next(), text.lines().nth(1)) else { return };
++                    if st::set_windows_looks(&st::WindowsLooks { light: light.into(), dark: dark.into() }).is_err() { return; }
++                } else {
++                    let names = st::windows_looks();
++                    if std::fs::write(&pair, format!("{}\n{}\n", names.light, names.dark)).is_err() { return; }
++                    st::set_style(Style::Mac);
++                }
++                crate::settings::relook(true);
++            }
++            52 => {
+                 let steps = [100u8, 85, 70, 55, 40];
+                 let next = steps.iter().position(|&v| v == op).map_or(0, |k| (k + 1) % steps.len());
+                 i18n::style::set_bar_opacity(steps[next]);
+diff --git a/plugins/topbar/src/mac.rs b/plugins/topbar/src/mac.rs
+index b5c70ff..bb1216d 100644
+--- a/plugins/topbar/src/mac.rs
++++ b/plugins/topbar/src/mac.rs
+@@ -942,6 +942,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+             let s = (app_rest * (0.7 + 0.3 * appear(key))).round();
+             let lift = hop(key, !b.wins.is_empty(), att) * sc(4) as f32;
+             let ic = match b.pin {
++                Some(_) if !b.icon.is_null() => b.icon,
+                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
+                 None => b.icon,
+             };
+@@ -967,16 +968,19 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+     // the right group: the same pieces as the other styles, soft washes for hover
+     let (top, bot) = (sc(6), h - sc(6));
+     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
+-    let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
+-    wash(dc, cell(l.apps.0, sc(24)), lit(TAPP, hot == TAPP || open_tf), sc(8));
+-    let turn = ease(hv(TF_KEY, open_tf));
+-    let cc = cell(l.apps.0, sc(24));
+-    chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), 180.0 + 180.0 * turn, mix(ink, pal().accent, turn));
++    let chevron_visible = tray::chevron_shown();
++    if chevron_visible {
++        let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
++        wash(dc, cell(l.apps.0, sc(24)), lit(TAPP, hot == TAPP || open_tf), sc(8));
++        let turn = ease(hv(TF_KEY, open_tf));
++        let cc = cell(l.apps.0, sc(24));
++        chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), 180.0 + 180.0 * turn, mix(ink, pal().accent, turn));
++    }
+     let bar = bar_idx();
+     TAPPS.with_borrow(|t| {
+         for (k, &ix) in bar.iter().enumerate() {
+             let (i, ti) = (k + 1, &t[ix]);
+-            let x = l.apps.0 + i as i32 * sc(24);
++            let x = l.apps.0 + tray::tray_slot(k, chevron_visible) as i32 * sc(24);
+             wash(dc, cell(x, sc(24)), lit(TAPP + i as i32, hot == TAPP + i as i32), sc(8));
+             if !ti.icon.is_null() {
+                 let size = icon_sc(16);
+@@ -986,6 +990,13 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+     });
+     SelectObject(dc, f_txt);
+     widgets::paint(dc, l.wid.0, top, bot);
++    if ime_width() > 0 {
++        let slot = cell(l.sys.0 - ime_width(), ime_width());
++        wash(dc, slot, lit(DOUBAO_IME, hot == DOUBAO_IME), sc(8));
++        let size = icon_sc(16).min(ime_width());
++        draw_icon(dc, IME_ICON.get(), ((slot.left + slot.right - size) / 2) as f32,
++            (mid - size / 2) as f32, size as f32, press_t(DOUBAO_IME));
++    }
+     paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
+     let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
+     let (st, vink) = status();

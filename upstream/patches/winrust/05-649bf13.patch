@@ -1,0 +1,38 @@
+diff --git a/common/src/style.rs b/common/src/style.rs
+index 0da775e..0415b32 100644
+--- a/common/src/style.rs
++++ b/common/src/style.rs
+@@ -58,10 +58,20 @@ impl Style {
+     }
+     /// Dark text on a light background.
+     pub fn light(self) -> bool {
++        if self == Style::Dock && let Some(colors) = custom_colors() {
++            let bg = colors[0];
++            if bg != u32::MAX {
++                return light_background(bg);
++            }
++        }
+         matches!(self, Style::Road | Style::Win98 | Style::Win11Light)
+     }
+ }
+ 
++fn light_background(bg: u32) -> bool {
++    299 * (bg & 255) + 587 * ((bg >> 8) & 255) + 114 * ((bg >> 16) & 255) >= 128_000
++}
++
+ static CUR: AtomicU8 = AtomicU8::new(u8::MAX); // index into ALL; MAX = not read yet
+ static READ_AT: AtomicU64 = AtomicU64::new(0); // when the file was last read, ms since the epoch
+ 
+@@ -724,6 +734,12 @@ mod tests {
+         assert_eq!(PALS.len(), ALL.len());
+     }
+ 
++    #[test]
++    fn dock_background_brightness() {
++        assert!(light_background(rgb(246, 249, 253)));
++        assert!(!light_background(rgb(24, 26, 32)));
++    }
++
+     #[test]
+     fn windows_11_styles_have_light_and_dark_palettes() {
+         assert_eq!(Style::parse("WIN11-LIGHT"), Style::Win11Light);

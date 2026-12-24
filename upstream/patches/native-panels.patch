@@ -1,0 +1,82 @@
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index cd3fa7a..f398fb0 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -4518,7 +4518,54 @@ fn pill_text(q: &str) -> String {
+     format!("{}|", q.chars().skip(skip).collect::<String>())
+ }
+ 
++#[derive(Debug, Eq, PartialEq)]
++enum NativePanel { Quick, Mixer, Bluetooth, Notifications, Time, Network, Power, Search, Language }
++
++fn native_panel(h: i32, left: bool, mid: bool) -> Option<NativePanel> {
++    use NativePanel::*;
++    match h {
++        VOL_I if mid => Some(Bluetooth),
++        VOL_I if !left => Some(Mixer),
++        WIFI_I if !left => Some(Network),
++        BAT_I if !left => Some(Power),
++        VOL_I | WIFI_I | BAT_I => Some(Quick),
++        CLOCK if left => Some(Notifications),
++        CLOCK => Some(Time),
++        SEARCH if left => Some(Search),
++        LANG if left => Some(Language),
++        _ => None,
++    }
++}
++
++#[test]
++fn native_panel_routes() {
++    use NativePanel::*;
++    assert_eq!(native_panel(VOL_I,true,false),Some(Quick));
++    assert_eq!(native_panel(VOL_I,false,false),Some(Mixer));
++    assert_eq!(native_panel(VOL_I,false,true),Some(Bluetooth));
++    assert_eq!(native_panel(WIFI_I,false,false),Some(Network));
++    assert_eq!(native_panel(CLOCK,true,false),Some(Notifications));
++    assert_eq!(native_panel(LANG,true,false),Some(Language));
++    assert_eq!(native_panel(TAPP,true,false),None);
++    assert_eq!(native_panel(DOUBAO_IME,true,false),None);
++}
++
+ unsafe fn click(h: i32, left: bool, mid: bool) {
++    if EXPLORER_UP.load(Relaxed) && let Some(panel) = native_panel(h,left,mid) {
++        use NativePanel::*;
++        match panel {
++            Quick => keys(&[VK_LWIN, 0x41]),
++            Mixer => keys(&[VK_LWIN, VK_CONTROL, 0x56]),
++            Bluetooth => open(&wide("ms-settings:bluetooth")),
++            Network => open(&wide("ms-settings:network-wifi")),
++            Power => open(&wide("ms-settings:powersleep")),
++            Notifications => keys(&[VK_LWIN, 0x4E]),
++            Time => open(&wide("ms-settings:dateandtime")),
++            Search => keys(&[VK_LWIN, 0x53]),
++            Language => keys(&[VK_LWIN, VK_SPACE]),
++        }
++        return;
++    }
+     match h {
+         // the wide pill is a search field itself: typing goes into it, the results open over it (#228)
+         SEARCH if left && lead_keys().iter().filter(|&&k| k == SEARCH).count() > 1 => {
+@@ -4899,6 +4946,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             InvalidateRect(hwnd, null(), 0);
+         }
+         WM_MOUSEWHEEL => {
++            if EXPLORER_UP.load(Relaxed) {
++                keys(&[if (wp >> 16) as i16 > 0 { VK_VOLUME_UP } else { VK_VOLUME_DOWN }]);
++                return 0;
++            }
+             add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 }); // wheel anywhere on the bar = volume
+             press(VOL_I); // the speaker flashes so it is clear what the wheel changed
+             KillTimer(hwnd, 2);
+diff --git a/plugins/topbar/src/second.rs b/plugins/topbar/src/second.rs
+index a6f7890..fb13996 100644
+--- a/plugins/topbar/src/second.rs
++++ b/plugins/topbar/src/second.rs
+@@ -429,6 +429,7 @@ unsafe fn panel(hwnd: HWND, kind: fly::Kind) {
+ 
+ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
+     match i {
++        CLOCK | 0 if EXPLORER_UP.load(Relaxed) => click(i, msg == WM_LBUTTONDOWN, msg == WM_MBUTTONDOWN),
+         CLOCK if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Cal),
+         CHEV if msg == WM_LBUTTONDOWN => choose(hwnd),
+         0 if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Start),

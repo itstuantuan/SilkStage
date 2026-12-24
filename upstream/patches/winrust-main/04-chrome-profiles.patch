@@ -1,0 +1,171 @@
+diff --git a/plugins/topbar/src/buttons.rs b/plugins/topbar/src/buttons.rs
+index a011fda..cc8ebdb 100644
+--- a/plugins/topbar/src/buttons.rs
++++ b/plugins/topbar/src/buttons.rs
+@@ -44,6 +44,7 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
+     PINS.with_borrow(|pins| btns.extend((0..pins.len()).map(|i| Btn { pin: Some(i), wins: vec![], icon: null_mut(), mon: 0, title: String::new() })));
+     let active = file_manager::replacement().is_some();
+     let manager = PINS.with_borrow(|p| p.iter().position(|p| p.file_manager));
++    let mut profile_icons = HashMap::new();
+     let mut loose: Vec<HWND> = Vec::new();
+     let mut anchors: Vec<(DragButton, DragButton)> = Vec::new();
+     // AUMID-less pins already standing for a window's AppUserModelID: a browser's web apps must not all collapse into
+@@ -63,6 +64,10 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
+         let pin = PINS.with_borrow(|p| {
+             let mine: Vec<usize> = (0..p.len()).filter(|&i| !p[i].file_manager && !p[i].target.is_empty() && p[i].target == exe).collect();
+             let id = unsafe { win_meta(w).0 };
++            if let Some((matched, icon)) = chrome_profile::resolve(p, &mine, &exe, &id) {
++                if !icon.is_null() { profile_icons.insert(w as usize, icon); }
++                return matched;
++            }
+             if mine.is_empty() {
+                 return (0..p.len()).find(|&i| !p[i].file_manager && pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
+             }
+@@ -118,6 +123,11 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
+             }
+         });
+     }
++    for b in &mut btns {
++        if let Some(icon) = b.wins.first().and_then(|w| profile_icons.get(&(*w as usize))) {
++            b.icon = *icon;
++        }
++    }
+     let keys: Vec<DragButton> = btns.iter().skip(1).filter_map(key_for_button).collect();
+     BUTTON_ORDER.with_borrow_mut(|order| {
+         order.retain(|key| keys.contains(key));
+diff --git a/plugins/topbar/src/chrome_profile.rs b/plugins/topbar/src/chrome_profile.rs
+new file mode 100644
+index 0000000..b812f55
+--- /dev/null
++++ b/plugins/topbar/src/chrome_profile.rs
+@@ -0,0 +1,86 @@
++//! Chrome may supply neither a badged window icon nor a relaunch resource.
++//! Keep profiles separate and use Chrome's own locally generated taskbar icons.
++use super::*;
++
++#[derive(Copy, Clone, Debug, Eq, PartialEq)]
++enum Profile {
++    Default,
++    Number(u32),
++}
++
++fn parse(name: &str) -> Option<Profile> {
++    if name == "default" { return Some(Profile::Default); }
++    let n = name.strip_prefix("profile")?.trim_start();
++    if !n.bytes().all(|b| b.is_ascii_digit()) { return None; }
++    n.parse().ok().map(Profile::Number)
++}
++
++fn profile(id: &str) -> Option<Profile> {
++    let (prefix, name) = id.strip_prefix("chrome.")?.split_once(".userdata.")?;
++    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric()) { return None; }
++    parse(name)
++}
++
++fn pick(pins: &[Pin], mine: &[usize], id: &str, wanted: Profile) -> Option<usize> {
++    let mut generic = None;
++    let mut explicit = None;
++    for &i in mine {
++        let p = &pins[i];
++        if p.aumid == id { return Some(i); }
++        if !p.aumid.is_empty() && p.aumid != "chrome" { continue; }
++        let args = p.args.trim().to_ascii_lowercase();
++        if args.is_empty() && wanted == Profile::Default {
++            generic.get_or_insert(i);
++        } else if args.strip_prefix("--profile-directory=").and_then(|s| parse(s.trim_matches('"'))) == Some(wanted) {
++            explicit.get_or_insert(i);
++        }
++    }
++    explicit.or(generic)
++}
++
++// None delegates non-profile windows (especially PWAs) to WinRust.
++pub(super) fn resolve(pins: &[Pin], mine: &[usize], exe: &str, id: &str) -> Option<(Option<usize>, HICON)> {
++    if !exe.ends_with(r"\chrome.exe") { return None; }
++    let wanted = profile(id)?;
++    let pin = pick(pins, mine, id, wanted);
++    let icon = EXE_ICONS.with_borrow_mut(|icons| *icons.entry(format!("chrome-profile:{wanted:?}")).or_insert_with(|| {
++        let Some(root) = std::env::var_os("LOCALAPPDATA") else { return null_mut() };
++        let dir = match wanted {
++            Profile::Default => "Default".into(),
++            Profile::Number(n) => format!("Profile {n}"),
++        };
++        let file = PathBuf::from(root).join("Google/Chrome/User Data").join(dir).join("Google Profile.ico");
++        unsafe { LoadImageW(null_mut(), wide(&file.to_string_lossy()).as_ptr(), IMAGE_ICON, icon_px(), icon_px(), LR_LOADFROMFILE) as HICON }
++    }));
++    Some((pin, icon))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn pin(id: &str, args: &str) -> Pin {
++        Pin { lnk: vec![], target: String::new(), args: args.into(), aumid: id.into(), icon: null_mut(), file_manager: false }
++    }
++    #[test]
++    fn default_only_reuses_generic_pin() {
++        let pins = [pin("chrome", "")];
++        assert_eq!(pick(&pins, &[0], "chrome.abc.userdata.default", Profile::Default), Some(0));
++        assert_eq!(pick(&pins, &[0], "chrome.abc.userdata.profile12", Profile::Number(12)), None);
++    }
++    #[test]
++    fn explicit_shortcut_then_exact_id_take_priority() {
++        let id = "chrome.abc.userdata.profile12";
++        let pins = [pin("", ""), pin("chrome", "--profile-directory=\"Profile 12\""), pin(id, ""), pin("", "--profile-directory=Default")];
++        assert_eq!(pick(&pins, &[0,1], id, Profile::Number(12)), Some(1));
++        assert_eq!(pick(&pins, &[0,1,2], id, Profile::Number(12)), Some(2));
++        assert_eq!(pick(&pins, &[0,3], "chrome.abc.userdata.default", Profile::Default), Some(3));
++    }
++    #[test]
++    fn accepts_only_chrome_profile_ids() {
++        assert_eq!(profile("chrome.abc123.userdata.default"), Some(Profile::Default));
++        assert_eq!(profile("chrome.xyz.userdata.profile12"), Some(Profile::Number(12)));
++        for id in ["msedge.abc.userdata.default", "chrome._crx_xyz", "chrome._crx_x.userdata.default", "chrome.x.userdata.profile../x", "chrome.abc.userdata.profile12.app"] {
++            assert_eq!(profile(id), None);
++        }
++    }
++}
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index ad851d1..4895480 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -22,6 +22,7 @@ use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
+ mod app_icon; // the app-icon size rule, pure so it can be tested on any host
+ mod clip;
+ mod icon_contrast;
++mod chrome_profile;
+ mod widgets; // the mods' widgets on the bar
+ mod emoji;
+ mod hist;
+diff --git a/plugins/topbar/src/paint.rs b/plugins/topbar/src/paint.rs
+index d2c8fde..0107e4b 100644
+--- a/plugins/topbar/src/paint.rs
++++ b/plugins/topbar/src/paint.rs
+@@ -235,6 +235,7 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+                 continue;
+             }
+             let ic = match b.pin {
++                Some(_) if !b.icon.is_null() => b.icon,
+                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
+                 None => b.icon,
+             };
+@@ -582,6 +583,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
+                 continue;
+             }
+             let ic = match b.pin {
++                Some(_) if !b.icon.is_null() => b.icon,
+                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
+                 None => b.icon,
+             };
+diff --git a/plugins/topbar/src/second.rs b/plugins/topbar/src/second.rs
+index 1564c98..32e6921 100644
+--- a/plugins/topbar/src/second.rs
++++ b/plugins/topbar/src/second.rs
+@@ -444,6 +444,7 @@ unsafe fn paint(hwnd: HWND) {
+                 continue;
+             }
+             let ic = match b.pin {
++                Some(_) if !b.icon.is_null() => b.icon,
+                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
+                 None => b.icon,
+             };

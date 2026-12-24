@@ -1,0 +1,36 @@
+{
+  "mode": "floating",
+  "width": 210,
+  "flightSpeed": 1,
+  "hideInactive": true,
+  "clickDesktopClears": true,
+  "minimizeToStrip": true,
+  "iconScale": 1.004093861579895,
+  "spacing": 20,
+  "tilt": 6,
+  "cardsAt": 0.5,
+  "panelWidth": 1,
+  "panelHeight": 38,
+  "panelOpacity": 0.55,
+  "panelBlur": 16,
+  "cornerWidth": 48,
+  "winTab": false,
+  "accent": "default",
+  "quality": "medium",
+  "lightFlights": false,
+  "checkUpdates": false,
+  "companions": [
+    "tortoiseproc",
+    "tortoisegitproc"
+  ],
+  "splitWindows": false,
+  "keepTogether": [
+    "explorer"
+  ],
+  "stageList": true,
+  "markPrevious": true,
+  "allStages": false,
+  "stagedOpacity": 0.4,
+  "stagedGray": 0.6,
+  "language": "zh-Hans"
+}

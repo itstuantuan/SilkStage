@@ -1,0 +1,38 @@
+diff --git a/plugins/topbar/src/mac.rs b/plugins/topbar/src/mac.rs
+index a54cf3d..fd8662a 100644
+--- a/plugins/topbar/src/mac.rs
++++ b/plugins/topbar/src/mac.rs
+@@ -160,7 +160,7 @@ pub(crate) fn divider_room() -> i32 {
+ 
+ /// The air between the pieces of the right group (tray, status, clock).
+ pub(crate) fn group_gap() -> i32 {
+-    sc(10)
++    sc(6)
+ }
+ 
+ pub(crate) fn pad() -> i32 {
+@@ -919,13 +919,9 @@ pub(crate) unsafe fn label(i: i32) -> String {
+     }
+ }
+ 
+-/// The time and the date on one line.
++/// The time on one line.
+ pub(crate) unsafe fn clock_line() -> String {
+-    let mut t: SYSTEMTIME = zeroed();
+-    GetLocalTime(&mut t);
+-    let mut b = [0u16; 40];
+-    let n = GetDateFormatW(0x0400, 0, &t, wide("ddd d").as_ptr(), b.as_mut_ptr(), 40).max(1) as usize - 1;
+-    format!("{}  \u{2022}  {}", clock_texts().0, String::from_utf16_lossy(&b[..n]))
++    clock_texts().0
+ }
+ 
+ /// Paints the bar over its glass.
+@@ -1124,7 +1120,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+     // the clock: the time and the date on one line
+     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
+     wash(dc, cb, lit(CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal) && !fly::month_only()), sc(8));
+-    SelectObject(dc, f_txt);
++    SelectObject(dc, f_small);
+     text(dc, &clock_line(), cb, ink, DT_CENTER);
+ }
+ 

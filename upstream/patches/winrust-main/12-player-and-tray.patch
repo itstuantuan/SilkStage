@@ -1,0 +1,747 @@
+diff --git a/plugins/topbar/src/buttons.rs b/plugins/topbar/src/buttons.rs
+index e68bf43..a1309a4 100644
+--- a/plugins/topbar/src/buttons.rs
++++ b/plugins/topbar/src/buttons.rs
+@@ -620,7 +620,7 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+     };
+     let first = || slot_key(0, lead_keys(), opt(Opt::StartFirst) != 0, sl);
+     if x >= l.apps.0 {
+-        return if menubar::on() {if x>=l.apps.1 {NONE} else if x>=l.apps.1-menubar::button_width() {POCKET} else {DRAWER}} else {status_hit(&l,x)};
++        return if menubar::on() {favorites::hit(&l,x)} else {status_hit(&l,x)};
+     }
+     if !l.btn_x.is_empty() {
+         let lead_n = l.lead + i32::from(!sl);
+diff --git a/plugins/topbar/src/custom_island.rs b/plugins/topbar/src/custom_island.rs
+index 2adb2a3..5953336 100644
+--- a/plugins/topbar/src/custom_island.rs
++++ b/plugins/topbar/src/custom_island.rs
+@@ -200,53 +200,10 @@ fn controls_visible(h:i32)->bool{
+     if personal::prefs().enabled {h>=sc(148)}else{has_controls(h)}
+ }
+ 
+-// A desktop NetEase snapshot has no Windows media session. Route only
+-// that player to its own command channel, never to the global media keys.
+-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+-enum ControlRoute { Session, Netease }
+-
+-fn control_route(session: bool, source: personal::Source) -> Option<ControlRoute> {
+-    if session { Some(ControlRoute::Session) }
+-    else if source == personal::Source::Netease { Some(ControlRoute::Netease) }
+-    else { None }
+-}
+-
+-fn controls_for(m: &crate::quick::Media) -> Option<ControlRoute> {
+-    control_route(m.session.is_some(), m.track.source)
+-}
+-
+-fn control_hit(w: i32, h: i32, x: i32, y: i32) -> Option<(ControlRoute, usize)> {
+-    if !controls_visible(h) { return None; }
+-    let i = media_buttons(w, h).iter().position(|r| hit(r, x, y))?;
+-    Some((controls_for(&media()?)?, i))
+-}
+-
+-fn player_action(route: ControlRoute, i: usize) {
+-    match route {
+-        ControlRoute::Session => crate::quick::media(i as u8),
+-        ControlRoute::Netease => {
+-            crate::quick::netease_command(i as i32);
+-            // No SMTC state event for this client. Re-read once the audio
+-            // endpoint and song metadata have had a chance to catch up.
+-            std::thread::spawn(|| {
+-                std::thread::sleep(std::time::Duration::from_millis(420));
+-                poll_media();
+-                std::thread::sleep(std::time::Duration::from_millis(900));
+-                poll_media();
+-            });
+-        }
+-    }
+-}
+-
+-#[test]
+-fn island_player_routes_only_known_players() {
+-    use personal::Source::*;
+-    assert_eq!(control_route(false, Netease), Some(ControlRoute::Netease));
+-    assert_eq!(control_route(false, Other), None);
+-    assert_eq!(control_route(false, Qq), None);
+-    for source in [Netease, Qq, Other] {
+-        assert_eq!(control_route(true, source), Some(ControlRoute::Session));
+-    }
++// Hit testing uses only the session from the last successful paint.
++fn control_hit(w: i32, h: i32, x: i32, y: i32) -> Option<usize> {
++    if !controls_visible(h) || !music_target::available() { return None; }
++    media_buttons(w,h).iter().position(|r| hit(r,x,y))
+ }
+ 
+ fn hit(r: &RECT, x: i32, y: i32) -> bool {
+@@ -548,7 +505,9 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
+ 
+     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+     let (dst, size, src) = (POINT { x: sx, y: sy }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
+-    UpdateLayeredWindow(hwnd, screen, &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
++    if UpdateLayeredWindow(hwnd, screen, &dst, &size, dc, &src, 0, &blend, ULW_ALPHA) != 0 {
++        music_target::present(m.filter(|_| custom && controls_visible(h)));
++    }
+     if !ST.with_borrow(|s| s.shown) {
+         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+         ST.with_borrow_mut(|s| s.shown = true);
+@@ -689,7 +648,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+             // the hover follows the pointer itself: WM_MOUSELEAVE misses a pointer that leaves while the window shrinks
+             let over = pointer_in(h);
+             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
+-            let hot = over.and_then(|(x, y)| control_hit(w, hh, x, y)).map_or(-1, |(_, i)| i as i32);
++            let hot = over.and_then(|(x, y)| control_hit(w, hh, x, y)).map_or(-1, |i| i as i32);
+             let changed = ST.with_borrow_mut(|s| {
+                 let hover = over.is_some() && s.alpha > 0.5;
+                 let c = s.hover != hover || s.hot != hot;
+@@ -744,7 +703,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+             let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16 & 0xFFFF) as i16 as i32);
+             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
+             match control_hit(w, hh, x, y) {
+-                Some((route, i)) => player_action(route, i),
++                Some(i) => music_target::press(i),
+                 None => ST.with_borrow_mut(|s| {
+                     s.pinned = !s.pinned;
+                     s.folded = false;
+diff --git a/plugins/topbar/src/favorites.rs b/plugins/topbar/src/favorites.rs
+new file mode 100644
+index 0000000..3333304
+--- /dev/null
++++ b/plugins/topbar/src/favorites.rs
+@@ -0,0 +1,239 @@
++//! Favorites share the native tray registrations and stay outside the palette.
++use super::*;
++pub(super) const FIRST: i32 = -850;
++pub(super) const LAST: i32 = FIRST + 5;
++pub(super) const VERIFY: usize = 0x59d2;
++fn pitch() -> i32 {
++    sc(28)
++}
++
++fn selected(icons: &[TIcon], list: &str, limit: usize) -> Vec<usize> {
++    let mut out = Vec::new();
++    for group in list.lines().take(limit) {
++        if let Some(i) = group.split('|').find_map(|key| {
++            icons.iter().position(|t| {
++                !t.hidden
++                    && !t.key.is_empty()
++                    && t.key != "deskfold.exe"
++                    && t.key.eq_ignore_ascii_case(key.trim())
++            })
++        }) {
++            if !out.contains(&i) {
++                out.push(i);
++            }
++        }
++    }
++    out
++}
++pub(super) fn indices() -> Vec<usize> {
++    if !menubar::on() {
++        return Vec::new();
++    }
++    static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++    let list = LIST.get_or_init(|| {
++        std::fs::read_to_string(appdata_file("topbar-favorites.txt")).unwrap_or_default()
++    });
++    let limit = unsafe { GetSystemMetrics(SM_CXSCREEN) / 5 / pitch().max(1) }.clamp(0, 6) as usize;
++    TAPPS.with_borrow(|t| selected(t, list, limit))
++}
++pub(super) fn width() -> i32 {
++    indices().len() as i32 * pitch()
++}
++fn start(l: &Layout) -> i32 {
++    l.apps.0 + menubar::folder_width()
++}
++pub(super) fn hit(l: &Layout, x: i32) -> i32 {
++    if x >= l.apps.1 {
++        NONE
++    } else if x >= l.apps.1 - menubar::button_width() {
++        POCKET
++    } else if x < start(l) {
++        DRAWER
++    } else {
++        FIRST + (x - start(l)) / pitch().max(1)
++    }
++}
++pub(super) fn center(l: &Layout, key: i32) -> i32 {
++    start(l) + (key - FIRST) * pitch() + pitch() / 2
++}
++pub(super) fn tip(key: i32) -> String {
++    indices()
++        .get((key - FIRST) as usize)
++        .and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|v| v.tip.clone())))
++        .unwrap_or_default()
++}
++pub(super) unsafe fn paint(dc: HDC, l: &Layout, mid: i32, hot: i32) {
++    for (slot, i) in indices().into_iter().enumerate() {
++        let key = FIRST + slot as i32;
++        let cx = center(l, key);
++        let size = sc(17);
++        glow(
++            dc,
++            key,
++            hot == key,
++            icon_highlight(cx, mid, sc(13)),
++            pal().bg,
++            pal().hover,
++            sc(7),
++        );
++        TAPPS.with_borrow(|t| {
++            if let Some(icon) = t.get(i).filter(|v| !v.icon.is_null()) {
++                icon_contrast::draw(dc, cx - size / 2, mid - size / 2, icon.icon, size);
++            }
++        });
++    }
++}
++pub(super) unsafe fn click(key: i32, left: bool) {
++    let item = indices()
++        .get((key - FIRST) as usize)
++        .and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|v| (v.hwnd, v.uid, v.cb, v.ver))));
++    if let Some(t) = item {
++        tray_click(t, left)
++    }
++}
++
++fn qt_tray(exe: &str, cls: &str) -> bool {
++    exe.rsplit('\\')
++        .next()
++        .is_some_and(|name| name.eq_ignore_ascii_case("telegram.exe"))
++        && cls.starts_with("Qt")
++        && cls.ends_with("TrayIconMessageWindowClass")
++}
++unsafe fn class(w: HWND) -> String {
++    let mut buf = [0u16; 128];
++    let n = GetClassNameW(w, buf.as_mut_ptr(), 128);
++    String::from_utf16_lossy(&buf[..n.max(0) as usize])
++}
++unsafe fn process(w: HWND) -> u32 {
++    let mut pid = 0;
++    GetWindowThreadProcessId(w, &mut pid);
++    pid
++}
++unsafe fn cloak(w: HWND) -> u32 {
++    let mut c = 0u32;
++    DwmGetWindowAttribute(w, 14, (&mut c as *mut u32).cast(), 4);
++    c
++}
++struct Search {
++    pid: u32,
++    window: HWND,
++}
++unsafe extern "system" fn each(w: HWND, param: LPARAM) -> i32 {
++    let search = &mut *(param as *mut Search);
++    if process(w) == search.pid
++        && GetWindow(w, GW_OWNER).is_null()
++        && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION
++        && GetWindowLongW(w, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
++        && class(w).ends_with("QWindowIcon")
++        && GetWindowTextLengthW(w) > 0
++    {
++        search.window = w;
++        return 0;
++    }
++    1
++}
++
++#[derive(Copy, Clone)]
++struct Pending {
++    owner: HWND,
++    main: HWND,
++    pid: u32,
++    screen: HMONITOR,
++    prior: HWND,
++    tries: u8,
++}
++thread_local! {
++    static CHECK:Cell<Option<Pending>>=const{Cell::new(None)};
++}
++pub(super) unsafe fn telegram(owner: HWND, left: bool) -> bool {
++    if !qt_tray(&exe_of(owner), &class(owner)) {
++        return false;
++    }
++    if !left {
++        return true;
++    }
++    let pid = process(owner);
++    let mut search = Search {
++        pid,
++        window: null_mut(),
++    };
++    EnumWindows(Some(each), (&mut search as *mut Search) as isize);
++    let main = search.window;
++    let prior = GetForegroundWindow();
++    if pid != 0 && !main.is_null() && (prior != main || cloak(main) != 0 || IsIconic(main) != 0) {
++        CHECK.set(Some(Pending {
++            owner,
++            main,
++            pid,
++            screen: dock_wake::clicked_display(),
++            prior,
++            tries: 0,
++        }));
++        SetTimer(BAR.load(Relaxed) as HWND, VERIFY, 150, None);
++    }
++    true
++}
++pub(super) unsafe fn verify() {
++    let bar = BAR.load(Relaxed) as HWND;
++    KillTimer(bar, VERIFY);
++    let Some(mut p) = CHECK.take() else { return };
++    if process(p.owner) != p.pid || process(p.main) != p.pid {
++        return;
++    }
++    let fg = GetForegroundWindow();
++    if fg != p.prior && process(fg) != p.pid && fg != bar && fg != menubar::window() {
++        return;
++    }
++    // Never uncloak a window ourselves. Let Qt finish its own restore.
++    if cloak(p.main) != 0 || IsWindowVisible(p.main) == 0 {
++        if p.tries < 4 {
++            p.tries += 1;
++            CHECK.set(Some(p));
++            SetTimer(bar, VERIFY, 150, None);
++        }
++        return;
++    }
++    dock_wake::select(p.main, p.screen);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn order_dedupe_and_hidden() {
++        let icon = |key: &str, hidden| TIcon {
++            hwnd: null_mut(),
++            uid: 1,
++            guid: [0; 16],
++            icon: null_mut(),
++            cb: 0,
++            ver: 0,
++            hidden,
++            tip: String::new(),
++            key: key.into(),
++        };
++        let t = [
++            icon("weixin.exe", false),
++            icon("gameviewer.exe", false),
++            icon("busy magpie.exe", true),
++            icon("magpie-windows-amd64.exe", false),
++        ];
++        assert_eq!(
++            selected(
++                &t,
++                "gameviewer.exe\nbusy magpie.exe|magpie-windows-amd64.exe\nwechat.exe|weixin.exe\nweixin.exe",
++                6
++            ),
++            vec![1, 3, 0]
++        );
++    }
++    #[test]
++    fn only_telegram_qt_callback() {
++        assert!(qt_tray(
++            r"C:\Apps\Telegram.exe",
++            "Qt6121TrayIconMessageWindowClass"
++        ));
++        assert!(!qt_tray("other.exe", "Qt6121TrayIconMessageWindowClass"));
++        assert!(!qt_tray("telegram.exe", "Qt6121QWindowIcon"));
++    }
++}
+diff --git a/plugins/topbar/src/island/personal/player.rs b/plugins/topbar/src/island/personal/player.rs
+index 749f6a5..515b0ad 100644
+--- a/plugins/topbar/src/island/personal/player.rs
++++ b/plugins/topbar/src/island/personal/player.rs
+@@ -119,7 +119,7 @@ pub(in crate::custom_island) unsafe fn paint(
+     } else {
+         let shift = sc(8) - ((1. - progress) * sc(8) as f32) as i32;
+         // Balance visible ink, not the empty box formerly occupied by a 40-DIP control.
+-        let label_only = controls_for(m).is_none();
++        let label_only = !crate::music_target::supports(m);
+         let top = sc(if label_only { 7 } else { 10 }) + shift;
+         let (line_y, rail_y) = if label_only { (75, 101) } else { (70, 86) };
+         badge(dc, m, sc(21), top, sc(36), fonts, accent);
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index 80095f3..0c78c63 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -55,7 +55,8 @@ mod custom_island;
+ mod menubar;
+ mod dock_scene;
+ mod dock_wake;
+-mod music_menu;
++mod music_target;
++mod favorites;
+ mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
+ mod dock_glass;
+ mod thumbs;
+@@ -622,6 +623,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+         }
+         // left: the language picker; right: straight to the next one (Win+Space is explorer's, gone under rs-shell)
+         DRAWER => menubar::drawer_click(left),
++        favorites::FIRST..=favorites::LAST => favorites::click(h, left),
+         POCKET => menubar::toggle(),
+         DOUBAO_IME => { let _ = i18n::launch::program(DOUBAO_SETTINGS); }
+         LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
+@@ -776,6 +778,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
+         SEARCH | TASKVIEW if mac_dock() => mac::lead_cx(h),
+         BELL => mac::bell_x(l) + mac::bell_w() / 2,
+         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
++        favorites::FIRST..=favorites::LAST => favorites::center(&l,h),
+         DRAWER => l.apps.0+menubar::folder_width()/2,
+         POCKET => l.apps.1-menubar::button_width()/2,
+         CLOCK => (l.clock.0 + l.clock.1) / 2,
+@@ -866,6 +869,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+         }
+         WM_PAINT => paint(hwnd),
+         WM_ERASEBKGND => return 1,
++        WM_TIMER if wp == favorites::VERIFY => favorites::verify(),
+         WM_TIMER if wp == dock_wake::TIMER => dock_wake::verify(),
+         WM_TIMER if wp == 41 => mac::width_step(hwnd),
+         WM_TIMER if wp == 43 => {
+diff --git a/plugins/topbar/src/menubar.rs b/plugins/topbar/src/menubar.rs
+index 5fcd2e1..2851a59 100644
+--- a/plugins/topbar/src/menubar.rs
++++ b/plugins/topbar/src/menubar.rs
+@@ -5,7 +5,6 @@ thread_local! {
+  static STRIP: Cell<HWND> = const {Cell::new(null_mut())};
+  static OVER: Cell<i32> = const {Cell::new(NONE)};
+  static TIP_UP: Cell<bool> = const {Cell::new(false)};
+- static RETURN_TO: Cell<HWND> = const {Cell::new(null_mut())};
+  static OPEN_AT: Cell<u64> = const {Cell::new(0)};
+ }
+ pub(super) fn window() -> HWND {
+@@ -60,7 +59,7 @@ pub(super) fn folder_width() -> i32 {
+     }
+ }
+ pub(super) fn button_width() -> i32 { icon_px()+sc(6) }
+-pub(super) fn drawer_width() -> i32 { folder_width()+button_width() }
++pub(super) fn drawer_width() -> i32 { folder_width()+favorites::width()+button_width() }
+ pub(super) unsafe fn drawer_click(left: bool) {
+     let t = drawer()
+         .and_then(|ix| TAPPS.with_borrow(|v| v.get(ix).map(|i| (i.hwnd, i.uid, i.cb, i.ver))));
+@@ -102,6 +101,7 @@ pub(super) unsafe fn draw_drawer(dc: HDC, l: &Layout, mid: i32, hot: i32) {
+         mix(pal().bg, pal().text, 0.36),
+         0,
+     );
++    favorites::paint(dc,l,mid,hot);
+     let cx = l.apps.1 - button_width()/2;
+     draw_more(dc,cx,mid,visible(),ease(hv(POCKET, hot == POCKET)));
+     let Some(ix)=drawer() else {return};
+@@ -169,27 +169,12 @@ unsafe fn position() {
+         SetWindowPos(window(),HWND_TOPMOST,x,y,width,height,SWP_NOACTIVATE);
+     }
+ }
+-unsafe fn restore_if_owned(before:HWND) {
+-    let current=GetForegroundWindow();
+-    if (current==BAR.load(Relaxed) as HWND || current==window()) && !before.is_null() && IsWindowVisible(before)!=0 && IsIconic(before)==0 {
+-        SetForegroundWindow(before);
+-    }
+-}
+-pub(super) unsafe fn return_focus(before:HWND) {
+-    restore_if_owned(before);
+-    if visible() && GetForegroundWindow()==before {
+-        RETURN_TO.set(before);
+-        SetTimer(window(),8,60,None);
+-    }
+-}
+ unsafe fn dismiss() {
+     if !visible(){return}
+     let w=window();
+     OVER.set(NONE);
+     hide_tip(w);
+     KillTimer(w,7);
+-    KillTimer(w,8);
+-    RETURN_TO.set(null_mut());
+     KillTimer(w,4);
+     ShowWindow(w, SW_HIDE);
+     if IsWindowVisible(TRAYFLY.get())!=0 { hide_tray_flyout(TRAYFLY.get()); }
+@@ -297,10 +282,6 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+         }
+         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+         WM_PAINT => paint_strip(w),
+-        WM_TIMER if wp == 8 => {
+-            KillTimer(w,8);
+-            restore_if_owned(RETURN_TO.replace(null_mut()));
+-        }
+         WM_TIMER if wp == 7 => {
+             let elapsed=now_ms().saturating_sub(OPEN_AT.get());
+             if elapsed < 120 {return 0}
+diff --git a/plugins/topbar/src/music_menu.rs b/plugins/topbar/src/music_menu.rs
+deleted file mode 100644
+index d064f65..0000000
+--- a/plugins/topbar/src/music_menu.rs
++++ /dev/null
+@@ -1,54 +0,0 @@
+-//! The NetEase tray owner can activate its main window to show a menu.
+-//! Keep routine transport controls with the bar; the native menu stays explicit.
+-use super::*;
+-use crate::island::personal::Source;
+-pub(super) fn intercept(left: bool, key: &str) -> bool {
+-    !left && Source::identify(key) == Source::Netease
+-}
+-pub(super) unsafe fn show(t: (HWND, u32, u32, u32)) {
+-    let (x, y) = cursor();
+-    let menu = CreatePopupMenu();
+-    if menu.is_null() {
+-        return;
+-    }
+-    for (id, s) in [(1, "上一首"), (2, "播放 / 暂停"), (3, "下一首")] {
+-        AppendMenuW(menu, MF_STRING, id, wide(s).as_ptr());
+-    }
+-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+-    AppendMenuW(menu, MF_STRING, 4, wide("网易云音乐原菜单…").as_ptr());
+-    let upper = menubar::visible() && menubar::contains(x,y);
+-    let owner = if upper {
+-        menubar::window()
+-    } else {
+-        BAR.load(Relaxed) as HWND
+-    };
+-    let edge = if upper { menubar::above(0) } else { y };
+-    let flags = TPM_RETURNCMD
+-        | TPM_NONOTIFY
+-        | TPM_RIGHTBUTTON
+-        | TPM_CENTERALIGN
+-        | TPM_BOTTOMALIGN;
+-    let before = GetForegroundWindow();
+-    let id = TrackPopupMenu(menu, flags, x, edge, 0, owner, null());
+-    DestroyMenu(menu);
+-    // A dismissed native menu may promote the Dock. Never undo an intentional
+-    // switch to another app, or bring a minimized window back.
+-    if upper && id != 4 { menubar::return_focus(before); }
+-    if id == 0 || IsWindow(t.0) == 0 || !intercept(false, &exe_of(t.0)) {
+-        return;
+-    }
+-    if id == 4 {
+-        tray::native_tray_click(t, false);
+-        return;
+-    }
+-    if (1..=3).contains(&id) {
+-        quick::netease_command(id - 1);
+-    }
+-}
+-#[test]
+-fn only_secondary_click_on_netease() {
+-    assert!(intercept(false, r"C:\Player\CloudMusic.exe"));
+-    assert!(!intercept(true, "cloudmusic.exe"));
+-    assert!(!intercept(false, "qqmusic.exe"));
+-    assert!(!intercept(false, "othercloudmusic.exe"));
+-}
+diff --git a/plugins/topbar/src/music_target.rs b/plugins/topbar/src/music_target.rs
+new file mode 100644
+index 0000000..4a01b8a
+--- /dev/null
++++ b/plugins/topbar/src/music_target.rs
+@@ -0,0 +1,117 @@
++//! Keep transport bound to the session on the frame that was presented.
++//! No new session lookup on click and no generic shell media messages.
++use super::*;
++use crate::island::personal::Source;
++use windows::Media::Control::GlobalSystemMediaTransportControlsSession as Session;
++
++fn allowed(source: Source, verified: &str) -> bool {
++    match source {
++        Source::Netease => verified.lines().any(|s| s.trim() == "netease"),
++        Source::Qq => verified.lines().any(|s| s.trim() == "qqmusic"),
++        Source::Other => false,
++    }
++}
++
++fn verified(source: Source) -> bool {
++    static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++    allowed(
++        source,
++        PROFILE.get_or_init(|| {
++            std::fs::read_to_string(appdata_file("topbar-verified-players.txt")).unwrap_or_default()
++        }),
++    )
++}
++
++#[derive(Clone)]
++struct Binding {
++    player: Session,
++    source: Source,
++    playing: bool,
++}
++
++thread_local! {
++    static FRAME:RefCell<Option<Binding>>=const { RefCell::new(None) };
++}
++
++fn usable(source: Source, actual: Source, session: bool, verified: bool) -> bool {
++    source != Source::Other && source == actual && session && verified
++}
++
++pub(super) fn supports(m: &quick::Media) -> bool {
++    usable(
++        m.track.source,
++        Source::identify(&m.app_id),
++        m.session.is_some(),
++        verified(m.track.source),
++    )
++}
++
++pub(super) fn present(m: Option<&quick::Media>) {
++    FRAME.replace(m.filter(|m| supports(m)).and_then(|m| {
++        Some(Binding {
++            player: m.session.clone()?,
++            source: m.track.source,
++            playing: m.playing,
++        })
++    }));
++}
++
++pub(super) fn available() -> bool {
++    FRAME.with_borrow(Option::is_some)
++}
++
++pub(super) fn press(i: usize) {
++    if let Some(target) = FRAME.with_borrow(Clone::clone) {
++        send(target, i);
++    }
++}
++
++fn send(target: Binding, i: usize) {
++    std::thread::spawn(move || {
++        unsafe {
++            let _ = windows::Win32::System::Com::CoInitializeEx(
++                None,
++                windows::Win32::System::Com::COINIT_MULTITHREADED,
++            );
++        }
++        let Binding {
++            player,
++            source,
++            playing,
++        } = target;
++        if !player
++            .SourceAppUserModelId()
++            .is_ok_and(|s| Source::identify(&s.to_string()) == source)
++        {
++            return;
++        }
++        let _ = match i {
++            0 => player.TrySkipPreviousAsync().and_then(|v| v.join()),
++            1 if playing => player.TryPauseAsync().and_then(|v| v.join()),
++            1 => player.TryPlayAsync().and_then(|v| v.join()),
++            2 => player.TrySkipNextAsync().and_then(|v| v.join()),
++            _ => return,
++        };
++        std::thread::sleep(std::time::Duration::from_millis(350));
++        crate::island::poll_media();
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn never_control_video_or_unverified_client() {
++        use Source::*;
++        assert!(!allowed(Other, "netease\nqqmusic"));
++        assert!(!allowed(Qq, "netease"));
++        assert!(allowed(Netease, "netease"));
++        assert!(!usable(Netease, Other, true, true));
++        assert!(!usable(Netease, Netease, false, true));
++        assert!(!usable(Netease, Netease, true, false));
++        assert!(usable(Netease, Netease, true, true));
++        assert!(!usable(Other, Other, true, true));
++        present(None);
++        assert!(!available());
++    }
++}
+diff --git a/plugins/topbar/src/popups.rs b/plugins/topbar/src/popups.rs
+index c044b33..1bc122e 100644
+--- a/plugins/topbar/src/popups.rs
++++ b/plugins/topbar/src/popups.rs
+@@ -377,6 +377,7 @@ pub(super) unsafe fn tip_text(h: i32) -> String {
+         KEYB => t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘", es: "Teclado táctil", de: "Touchtastatur", fr: "Clavier tactile", tr: "Dokunmatik klavye", tw: "觸控式鍵盤", ko: "터치 키보드").into(),
+         0 => "Start".into(),
+         DRAWER => "桌面抽屉".into(),
++        favorites::FIRST..=favorites::LAST => favorites::tip(h),
+         POCKET => "系统托盘".into(),
+         TAPP => "Hidden icons".into(),
+         GEAR => t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置", es: "Configuración de la barra", de: "Leisteneinstellungen", fr: "Paramètres de la barre", tr: "Çubuk ayarları", tw: "工作列設定", ko: "작업 표시줄 설정").into(),
+diff --git a/plugins/topbar/src/quick.rs b/plugins/topbar/src/quick.rs
+index 2dedef7f0b984552c3d2b63fe567345b7a5ca82d..4a8b166b73301dd83837f475af8bccb4d8dde5d0 100644
+GIT binary patch
+delta 672
+zcmb7>zfM#^6vjh<!i7dK3N{{s!CkYtKq=&!-PjPwCDAQtAe-5{2X<ioIcH{90tO4-
+zVB&k2(9=`e*!U9q2F_f-09Kyz%bD-|zHhF6j(z<x_U*iV262{`p$&$4!agYG_z*#Q
+z;w2ctj?n@+E(GY2BH)go)XG^c2u1@`wPcVcn(T1Z*Q08IcpohRQ{a_F!CbT+Mooj$
+z&_i$ogwk6(jmiNb5!WgUzdKJS*bw{SQ|sNhIW^(3)ts!j!mrle<2>(ZZ%bTT+eU|s
+zFzmLUPf~huaoYYc6?R*-Gs#>z0GToBO7H3oIQffsgW1s%VHok^O#<V4g3|yPcw#*f
+z(JWJBv~|$)4pb!O5(QV7Jv7=vG*yz@0MPM=#t4)tl~&?7x>h_~9RO){@G6!gba`~&
+zDgo86i*EqmzxjhKg2YX#BL5Q|^0(o;n4N#P?zCef&sS<;b@NGBC}tmZo7Kr?H*6Fy
+z!kf+MmrF}AlM@&(a9MBU`StDWt{Baq&D`n<B(Ge8kgto><9{)~{}^%M<nz4(yGi5w
+VVX;_GNy1fO!?~QhSl|9K{|72#;zR%d
+
+delta 1033
+zcma)5%Wl&^6jf2#1Q1lTND-}i(?zkX$Zf-8F>OF@5$`mqS`-!tYZBiiR{fG^LQ>)q
+zkXW%Db<Zaty5tMkAXvbLe_+K2a2+RAXg7G{vFFY?_ndR*@aM#rUlSkSnMXG_ADv^1
+zi;(jSF02R}nr=A45`l*n_iZii#?UoFm+w1%6R5Cj$cWeX3=y=WI;xVHRiDb2)z`{W
+zKLf*u%CymuIQ~y;D*P8aSKJwJFjkf=jC37(#|$3rd8n1pc6g76q2<_2&2PUrI^2Gf
+z?Pr#kmtmJjO_U&8j)0^Yi~wJv4^D&rAvE2f#$E6d1P~~M6ZlX=H}IPRWB?p$QP2?>
+z87Ueau~F>FAcVT>pfADW```x>up0&ff%~vi+TA3ql>wNM3EMSIv_ong8b0_akqfly
+zf#)U8);*hnbG<;a)a=rdTG*O9p9)?Z$W&94Z&jr_S#=W?shA>>`n-t|r9>DO3Gubq
+zi@`JQqufbV2-*zxG=03pb%cz^{G*`Mw>#$Cv7w{rjE0k>E@BXd`o2A_u9{O5pz>xe
+z2gM?c64^?{==w3hfxf0LZd}ReP#kuvUROV>KhG-4o}W=aa#NEDhx#xx+kg6yu`2P9
+zzou`OsBPY)@nWoZkN&1R)jU)JA=6EyuWHFME0xW1sbp^5JxDzob)CEun>s{32BFm>
+zE|Ia0W23fEj=~nU#YWU0<obZn7sw-Fg_8WtgOE03v}Vk2yDs^6nuBI1*GcY2T9Mp`
+zkt0OmOQ*4~Ee=Vsi&oIkIyAQ@j5|wXK%uWZ&K8ElKy7<m)>}YB0X<lO;%!(h<e@NF
+ztmeTQEN;NT8XcQq<IZTE6W-*>1}>m2oL88K5ySdAtlpxGvQOsK`%Ba6_w#FKE@b`!
+DGXF=t
+
+diff --git a/plugins/topbar/src/tray.rs b/plugins/topbar/src/tray.rs
+index 261ec2a..8e61f4c 100644
+--- a/plugins/topbar/src/tray.rs
++++ b/plugins/topbar/src/tray.rs
+@@ -425,14 +425,13 @@ thread_local! {
+ 
+ /// Posts the same messages explorer would for a click on the icon; the app shows its own window or menu.
+ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
+-    if !left && crate::music_menu::intercept(false,&exe_of(t.0)) {
+-        crate::music_menu::show(t);
+-        return;
+-    }
+     native_tray_click(t,left);
+ }
+ pub(super) unsafe fn native_tray_click(t: (HWND, u32, u32, u32), left: bool) {
+     let (hwnd, uid, cb, ver) = t;
++    // Qt 6 expects packed v4 notifications even if SETVERSION was lost.
++    let qt = cb != 0 && favorites::telegram(hwnd, left);
++    let ver = if qt { 4 } else { ver };
+     if cb == 0 {
+         return;
+     }
+@@ -458,6 +457,11 @@ pub(super) unsafe fn native_tray_click(t: (HWND, u32, u32, u32), left: bool) {
+     if double {
+         LAST_CLICK.set((0, 0, 0)); // a third click starts a new pair
+     }
++    if qt && left {
++        // Deliver a single trigger. A synthesized double-click can hide it again.
++        post(0x400);
++        return;
++    }
+     match (left, ver >= 3) {
+         (true, v3) => {
+             [WM_LBUTTONDOWN, WM_LBUTTONUP].into_iter().for_each(post);
+@@ -485,7 +489,8 @@ pub(crate) fn bar_idx() -> Vec<usize> {
+             slots.sort_by_key(|&i| pins.iter().position(|key| *key == t[i].key));
+         }
+         if menubar::on() {
+-            slots.retain(|&i| t[i].key!="deskfold.exe");
++            let direct=favorites::indices();
++            slots.retain(|&i| t[i].key!="deskfold.exe" && !direct.contains(&i));
+             slots.truncate(menubar::capacity());
+         }
+         slots
+@@ -527,7 +532,8 @@ pub(crate) fn tray_slot(k: usize, chevron: bool) -> usize {
+ 
+ /// Indices into TAPPS of the icons only the flyout shows (everything not kept on the bar).
+ pub(crate) fn over_idx() -> Vec<usize> {
+-    let bar = bar_idx();
++    let mut bar = bar_idx();
++    bar.extend(favorites::indices());
+     TAPPS.with_borrow(|t| (0..t.len()).filter(|i| !t[*i].hidden && !(menubar::on() && t[*i].key=="deskfold.exe") && !bar.contains(i)).collect())
+ }
+ 

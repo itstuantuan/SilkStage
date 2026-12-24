@@ -1,0 +1,188 @@
+diff --git a/plugins/topbar/src/custom_island.rs b/plugins/topbar/src/custom_island.rs
+index 5953336..0e45652 100644
+--- a/plugins/topbar/src/custom_island.rs
++++ b/plugins/topbar/src/custom_island.rs
+@@ -144,6 +144,10 @@ pub(crate) fn target(hover: bool, pinned: bool, folded: bool, peek: bool, slim_o
+     }
+ }
+ 
++fn fullscreen_size(fullscreen: bool, normal: Size) -> Size {
++    if fullscreen { Size::Slim } else { normal }
++}
++
+ fn dims(s: Size, playing: bool, has_media: bool) -> (f32, f32) {
+     let (w, h) = match s {
+         Size::Slim => SLIM,
+@@ -323,7 +327,8 @@ fn media_worker(rx: std::sync::mpsc::Receiver<()>) {
+ unsafe fn step() -> bool {
+     let prefs = personal::prefs();
+     let (fs, focus) = if prefs.enabled { personal::context() } else { (fullscreen_app(), false) };
+-    let want_on = on() && !fs;
++    // Keep a slim, click-through pill visible over fullscreen content.
++    let want_on = on();
+     let m = media();
+     let playing = m.as_ref().is_some_and(|m| m.playing);
+     let t = now();
+@@ -335,10 +340,15 @@ unsafe fn step() -> bool {
+         }
+         s.track = title;
+         let keep_open = playing && !s.folded && crate::opt(Opt::IslandKeepOpen) != 0;
+-        let size = target(s.hover, s.pinned || keep_open, s.folded, t < s.peek_until, slim_allowed(), playing);
+-        let size = if prefs.enabled {personal::size(size, focus, s.hover, prefs.hover_only)} else { size };
+-        // Keep a clock at rest. An explicit fold and true fullscreen still take priority.
+-        let size = if prefs.enabled && !s.folded && size == Size::Slim { Size::Compact } else { size };
++        let normal_size = {
++            let size = target(s.hover, s.pinned || keep_open, s.folded, t < s.peek_until, slim_allowed(), playing);
++            let size = if prefs.enabled {personal::size(size, focus, s.hover, prefs.hover_only)} else { size };
++            // Keep a clock at rest. An explicit fold still takes priority.
++            if prefs.enabled && !s.folded && size == Size::Slim { Size::Compact } else { size }
++        };
++        // Fullscreen owns the surface. Keep only the thin horizontal island so it
++        // does not compete with the video or game and never expands on hover.
++        let size = fullscreen_size(fs, normal_size);
+         let (tw, th) = dims(size, playing, m.is_some());
+         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
+         let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
+@@ -772,6 +782,12 @@ mod tests {
+         assert_eq!(target(true, false, true, false, false, true), Size::Expanded);
+     }
+ 
++    #[test]
++    fn fullscreen_collapses_to_a_slim_strip() {
++        assert_eq!(fullscreen_size(true, Size::Expanded), Size::Slim);
++        assert_eq!(fullscreen_size(false, Size::Expanded), Size::Expanded);
++    }
++
+     #[test]
+     fn folds_when_asked_or_idle_with_slim_on() {
+         assert_eq!(target(false, false, true, false, false, true), Size::Slim);
+diff --git a/plugins/topbar/src/fullscreen.rs b/plugins/topbar/src/fullscreen.rs
+index 8f1c8a1..9878c28 100644
+--- a/plugins/topbar/src/fullscreen.rs
++++ b/plugins/topbar/src/fullscreen.rs
+@@ -256,6 +256,44 @@ pub(super) unsafe fn bar_area() -> [i32; 4] {
+     }
+ }
+ 
++// Windows' own Start menu is hosted by StartMenuExperienceHost when Explorer is up.
++// WinRust normally leaves the Win key to Explorer, so the custom flyout state alone
++// cannot tell fullscreen polling that Start is visible.
++unsafe extern "system" fn find_native_start(w: HWND, found: LPARAM) -> BOOL {
++    if IsWindowVisible(w) == 0 {
++        return 1;
++    }
++    let mut cls = [0u16; 64];
++    let n = GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
++    if String::from_utf16_lossy(&cls[..n]) != "Windows.UI.Core.CoreWindow" {
++        return 1;
++    }
++    let mut pid = 0;
++    GetWindowThreadProcessId(w, &mut pid);
++    if pid == 0 {
++        return 1;
++    }
++    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
++    if process.is_null() {
++        return 1;
++    }
++    let mut path = [0u16; 512];
++    let mut len = path.len() as u32;
++    let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0;
++    CloseHandle(process);
++    if ok && String::from_utf16_lossy(&path[..len as usize]).to_ascii_lowercase().ends_with("\\startmenuexperiencehost.exe") {
++        *(found as *mut bool) = true;
++        return 0;
++    }
++    1
++}
++
++unsafe fn native_start_open() -> bool {
++    let mut found = false;
++    EnumWindows(Some(find_native_start), &mut found as *mut bool as LPARAM);
++    found
++}
++
+ // Start is an explicit request to see the bar, even during the fullscreen settling delay.
+ pub(super) fn hide_for_fullscreen(fullscreen: bool, start_open: bool) -> bool {
+     fullscreen && !start_open
+@@ -264,7 +302,8 @@ pub(super) fn hide_for_fullscreen(fullscreen: bool, start_open: bool) -> bool {
+ pub(super) unsafe fn fs_update(hwnd: HWND) {
+     update_remote_fg(GetForegroundWindow());
+     second::update(hwnd);
+-    let fs = hide_for_fullscreen(fs_settled(fullscreen_now(hwnd)), fly::is_open(fly::Kind::Start));
++    let start_open = fly::is_open(fly::Kind::Start) || native_start_open();
++    let fs = hide_for_fullscreen(fs_settled(fullscreen_now(hwnd)), start_open);
+     // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
+     // edges all the time); Win opens Start, which brings the bar with it
+     let mut pt = POINT { x: 0, y: 0 };
+diff --git a/plugins/topbar/src/island.rs b/plugins/topbar/src/island.rs
+index ae3bf71..ba07967 100644
+--- a/plugins/topbar/src/island.rs
++++ b/plugins/topbar/src/island.rs
+@@ -198,6 +198,10 @@ pub(crate) fn target(open: bool, hud: bool, rest: u32, timer: bool, covered: boo
+     }
+ }
+ 
++fn fullscreen_size(fullscreen: bool, normal: Size) -> Size {
++    if fullscreen { Size::Nub } else { normal }
++}
++
+ fn dims(s: Size, wide: bool, has_media: bool) -> (f32, f32) {
+     let (w, h) = match s {
+         Size::Hidden => (NUB.0, 2.0),
+@@ -536,8 +540,10 @@ unsafe fn step(fs: bool) -> bool {
+             s.dirty = true;
+         }
+         let timer = s.timer_end != 0;
+-        let size = target(s.hover || s.pinned, s.hud.is_some(), rest_mode(), timer, cov);
+-        let wide = playing && !timer;
++        // Fullscreen keeps only the thin horizontal island. It remains visible as
++        // a quiet strip, while hover, media and HUD content stay out of the way.
++        let size = fullscreen_size(fs, target(s.hover || s.pinned, s.hud.is_some(), rest_mode(), timer, cov));
++        let wide = playing && !timer && !fs;
+         let (tw, th) = dims(size, wide, m.is_some());
+         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
+         let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
+@@ -545,7 +551,7 @@ unsafe fn step(fs: bool) -> bool {
+         (s.w, s.vw) = spring(s.w, s.vw, tw, dt);
+         (s.h, s.vh) = spring(s.h, s.vh, th, dt);
+         let ta = match size {
+-            _ if !on() || fs => 0.0,
++            _ if !on() => 0.0,
+             Size::Hidden => 0.0,
+             Size::Nub => NUB_ALPHA,
+             _ => 1.0,
+@@ -1195,6 +1201,12 @@ mod tests {
+         assert!(NUB.0 <= 40.0 && NUB.1 <= 4.0 && NUB_ALPHA <= 0.5);
+     }
+ 
++    #[test]
++    fn fullscreen_collapses_to_a_nub() {
++        assert_eq!(fullscreen_size(true, Size::Expanded), Size::Nub);
++        assert_eq!(fullscreen_size(false, Size::Expanded), Size::Expanded);
++    }
++
+     #[test]
+     fn spring_settles_on_the_target() {
+         let (mut x, mut v) = (0.0f32, 0.0f32);
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index ac28ee4..f5ce268 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -113,6 +113,7 @@ use windows::{
+     },
+     core::{Interface, PCWSTR},
+ };
++use windows_sys::core::BOOL;
+ use windows_sys::Win32::{
+     Foundation::*,
+     Globalization::{GetDateFormatW, GetLocaleInfoW, GetTimeFormatW},
+@@ -130,7 +131,7 @@ use windows_sys::Win32::{
+         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+         SystemInformation::{GetLocalTime, GetSystemTime, GetTickCount64},
+-        Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess},
++        Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+         Time::{FileTimeToSystemTime, SystemTimeToFileTime},
+     },
+     UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},

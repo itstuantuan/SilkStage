@@ -1,0 +1,143 @@
+diff --git a/plugins/topbar/src/island.rs b/plugins/topbar/src/island.rs
+index 9dcd349..7e9c1f4 100644
+--- a/plugins/topbar/src/island.rs
++++ b/plugins/topbar/src/island.rs
+@@ -3,7 +3,7 @@
+ //!   - slim:     a thin line, when "fold into a thin line" is on and nothing plays, or after a right click;
+ //!   - compact:  the clock, or a moving equalizer and the track's title while music plays;
+ //!   - expanded: time and date, the track with previous / play-pause / next, the battery.
+-//! It opens while the pointer is over it, a click keeps it open (a second click lets it go), a right click folds it.
++//! It opens while the pointer is over it, a click keeps it open (a second click lets it go), a right click opens its menu.
+ //! A new track opens it for a few seconds. It hides while a fullscreen app runs.
+ //!
+ //! It is painted in the bar's colours and transparency (the style, custom colours, opacity), re-read every frame.
+@@ -225,7 +225,7 @@ fn watch_media() {
+                 let _ = old.RemoveMediaPropertiesChanged(a);
+                 let _ = old.RemovePlaybackInfoChanged(b);
+             }
+-            if let Ok(s) = m.GetCurrentSession() {
++            if let Some(s) = crate::quick::preferred_session(m) {
+                 let a = s.MediaPropertiesChanged(&TypedEventHandler::new(|_, _| {
+                     refresh();
+                     Ok(())
+@@ -266,7 +266,8 @@ unsafe fn step() -> bool {
+             s.peek_until = t + 3000;
+         }
+         s.track = title;
+-        let size = target(s.hover, s.pinned, s.folded, t < s.peek_until, slim_allowed(), playing);
++        let keep_open = playing && !s.folded && crate::opt(Opt::IslandKeepOpen) != 0;
++        let size = target(s.hover, s.pinned || keep_open, s.folded, t < s.peek_until, slim_allowed(), playing);
+         let (tw, th) = dims(size, playing, m.is_some());
+         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
+         let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
+@@ -411,7 +412,9 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
+     }
+ 
+     // 3. coverage -> premultiplied alpha; GDI left alpha 0 everywhere, so it is set from the mask alone
+-    let a_all = (alpha.clamp(0.0, 1.0) * 255.0 * i18n::style::bar_opacity() as f32 / 100.0) as u32; // the bar's transparency too
++    // Keep the rounded mask and fullscreen fade, but give controls a solid surface.
++    let opacity = if expanded_ish || ST.with_borrow(|s| s.hover) { 100 } else { i18n::style::bar_opacity() };
++    let a_all = (alpha.clamp(0.0, 1.0) * 255.0 * opacity as f32 / 100.0) as u32;
+     for (p, &c) in px.iter_mut().zip(mask.iter()) {
+         let a = c as u32 * a_all / 255;
+         let (r, g, b) = ((*p >> 16 & 255) * a / 255, (*p >> 8 & 255) * a / 255, (*p & 255) * a / 255);
+@@ -619,6 +622,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+             0
+         }
+         WM_RBUTTONUP => {
++            let menu = CreatePopupMenu();
++            if menu.is_null() { return 0; }
++            let settings = t!("Настройки острова", "Island settings", ja: "アイランドの設定", pt: "Configurações da ilha", zh: "灵动岛设置");
++            let fold = t!("Свернуть", "Fold", ja: "たたむ", pt: "Recolher", zh: "收起");
++            AppendMenuW(menu, MF_STRING, 1, wide(settings).as_ptr());
++            AppendMenuW(menu, MF_STRING, 2, wide(fold).as_ptr());
++            let mut pt = POINT { x: 0, y: 0 };
++            GetCursorPos(&mut pt);
++            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
++            DestroyMenu(menu);
++            if cmd == 1 { settings::island_settings(); }
++            if cmd != 2 { return 0; }
+             ST.with_borrow_mut(|s| {
+                 s.folded = true;
+                 s.pinned = false;
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index 5465e01..1b18bad 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -233,8 +233,8 @@ fn appdata_file(name: &str) -> PathBuf {
+ 
+ /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
+ #[derive(Clone, Copy)]
+-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim }
+-pub(crate) const OPTS: [(Opt, &str); 24] = [
++pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandKeepOpen }
++pub(crate) const OPTS: [(Opt, &str); 25] = [
+     (Opt::NoSearch, "topbar-no-search.txt"),
+     (Opt::NoTaskView, "topbar-no-taskview.txt"),
+     (Opt::NoGear, "topbar-no-gear.txt"),
+@@ -259,6 +259,7 @@ pub(crate) const OPTS: [(Opt, &str); 24] = [
+     (Opt::Island, "topbar-island.txt"), // the Dynamic Island at the top of the screen
+     (Opt::IslandNotch, "topbar-island-notch.txt"), // 1: hangs from the top edge like a notch instead of floating
+     (Opt::IslandSlim, "topbar-island-slim.txt"), // 1: folds into a thin line when nothing is going on
++    (Opt::IslandKeepOpen, "topbar-island-keep-open.txt"),
+ ];
+ static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
+ 
+diff --git a/plugins/topbar/src/quick.rs b/plugins/topbar/src/quick.rs
+index 789fae85dac237088d0b5a5a9c85a1ddac5102ac..e5af20269d572f73695e8e9dee04b7f43647d409 100644
+GIT binary patch
+delta 1560
+zcmaJ>O>fgc5LMJ$_z+b~s~!*|fg-yyZWGc}bv~*}6jVV=QPT?_vbM>lS=F(PcijR_
+zlmp_%0m)Z>11jo2K;k!W;?_UGjq&cfNn1n?&c-`$=FOWo`7!wUId^iaJjW^LEbtw8
+z9t!-f?Wo@kE4fzwnygmt<c^cq74rrV4*Jf5^i8t0bbUyCvQMKyHJ|VJ(CP*Or?sX7
+z+awZ<c<XN)Mk|gY>WlOI&4vYGL=RaI^9wIE5q!ydp$8kj2sQ+bhzOz@9(qs*iS@{P
+z=I^VhAw2etLeqo?4cH3;Pabq5%?2Fj0Y9t*nuJZb8_|wo+KjtA=uwyWZKDvXl%|eP
+zF%cDUgdHjJRhefXpB@#^iv@%v=5)7>thNH5s)$Yy0SD$o*2`E%WTERA1wLMCtlSP#
+zGPs#c-klz%@mi*H+EA~9jJcXY(n;Cq9EwnyThUg}g#~y@X$YcARRgdW3laDzUhKC)
+z1oDQH9vw=yG=ifp^C&REv!;N)V_a}ss-eo-L6pte%nzg&+Ki{|(zdI$Fve%2jg(Dj
+zbN$iAn(YOx0~}3&k5&6+HmX%yC$L){3T?;&VZ3Lw&>GYP^d0Kdq3E(vt)B9w1BFd>
+z8ZVywDeoqqDpNy2M9h^?=~T~$RtJr@pHQKxa?NZMPCO6g&OkOpuVPHcBf{;G(CB-p
+zQXh;(+fGmR4*P)Q?bttxNa&(qi;jum%tM?4us+C0EV?EPrj#&ERZ;Dhp@}8A%A9Gz
+zKSZ_wd0Eis{gL;Q+2u9oun&jQKeB7b+1934*3QPJ+qp0-)az{Os>X%n_tO2-xynIq
+zQlp&AeAem5<uAE=N>q=w1Wld!54P3h=E{6>HZe%bE3-2y63ygNkK-b!f1=YDE5CBj
+zRDD;kP-d!hf87Igw9ABh)TO?w42k@YWn<|A;GP1HLmD}bQZe~nyZulLD%YimTBciU
+z!K<PLr8i2yd7kQ3!aEsMGLw_q%oUuzLuko@VhVNpAflLNxT3_BFV`F4vXY4F5NtdH
+js)EJ;0ClwsC{-?_sk+j=$;K|RD`f^7<WHxo-zNS7N{03y
+
+delta 104
+zcmX@w!+5B6gMi6oJ(KBNX?Y68sl~;a`FWG~D~L_jw6L5kV&OO0!K#1qBP*53dX|!#
+z*{!n}H#gh#GfwVe6`owjD<qMbrjV0bq7a;)o2pT)sbC8?qES_Hv!eZe#?7mpW-$W*
+Dx_%_)
+
+diff --git a/plugins/topbar/src/settings.rs b/plugins/topbar/src/settings.rs
+index b84443b..e7dbf94 100644
+--- a/plugins/topbar/src/settings.rs
++++ b/plugins/topbar/src/settings.rs
+@@ -402,7 +402,11 @@ unsafe fn rows(s: usize) -> Vec<Row> {
+                     flip(Opt::IslandSlim);
+                     island::update();
+                 }),
+-                Row::new(t!("Наведите, чтобы раскрыть; клик закрепляет, правый клик сворачивает", "Hover to open it; a click keeps it open, a right click folds it", ja: "ポインターで展開、クリックで固定、右クリックでたたむ", pt: "Passe o mouse para abrir; um clique fixa, o botão direito recolhe", zh: "悬停展开；单击保持展开，右键收起"), Kind::Head, |_| {}),
++                toggle(t!("Не сворачивать при воспроизведении", "Stay expanded during playback", ja: "再生中は展開したままにする", pt: "Manter expandida durante a reprodução", zh: "播放时保持展开"), crate::opt(Opt::IslandKeepOpen) != 0, || {
++                    flip(Opt::IslandKeepOpen);
++                    island::update();
++                }),
++                Row::new(t!("Наведение раскрывает, клик закрепляет, правый клик открывает меню", "Hover to expand, click to pin, right-click for options", ja: "ホバーで展開、クリックで固定、右クリックでメニュー", pt: "Passe para expandir, clique para fixar, botão direito para opções", zh: "悬停展开，单击固定，右键打开菜单"), Kind::Head, |_| {}),
+             ]
+         }
+         6 => {
+@@ -481,6 +485,14 @@ fn keep_visible(now: i32, i: usize, h: i32) -> i32 {
+ }
+ 
+ /// Opens the window, or brings the open one to the front.
++pub(crate) unsafe fn island_settings() {
++    bar_settings();
++    let h = WIN.get();
++    if !h.is_null() {
++        goto(h, 5);
++    }
++}
++
+ pub(crate) unsafe fn bar_settings() {
+     let w = WIN.get();
+     if !w.is_null() && IsWindow(w) != 0 {

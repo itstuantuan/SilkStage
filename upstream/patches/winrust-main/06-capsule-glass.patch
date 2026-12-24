@@ -1,0 +1,338 @@
+diff --git a/plugins/topbar/src/anim.rs b/plugins/topbar/src/anim.rs
+index 50d8c08..a711f85 100644
+--- a/plugins/topbar/src/anim.rs
++++ b/plugins/topbar/src/anim.rs
+@@ -168,7 +168,7 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
+     }
+     if p == target {
+         KillTimer(hwnd, 5);
+-        if p == 1.0 && mac_dock() {
++        if p == 1.0 && (mac_dock() || dock_glass::enabled()) {
+             // It came back over something else than it left: the glass looks at what is behind it again. Only now:
+             // looking and bending take 50 ms, which the slide used to wait for before its first step.
+             liquid::refresh(hwnd);
+diff --git a/plugins/topbar/src/dock_glass.rs b/plugins/topbar/src/dock_glass.rs
+index 5760be1..3a54621 100644
+--- a/plugins/topbar/src/dock_glass.rs
++++ b/plugins/topbar/src/dock_glass.rs
+@@ -1,5 +1,46 @@
+ use super::*;
+ 
++// The capsule keeps its own layout, hit testing, tray and shadow. Only its material
++// is shared with Oxid. Never swap a user's saved theme for a GPU setting.
++thread_local! {
++    static ENABLED: Cell<bool> = Cell::new(std::fs::read_to_string(appdata_file("capsule-glass.txt"))
++        .map_or(true, |s| s.trim() != "0"));
++}
++
++pub(super) fn selected() -> bool { style() == Style::Dock && dock() }
++
++pub(super) fn enabled() -> bool { selected() && ENABLED.get() && i18n::style::glass_cfg().liquid }
++
++pub(super) fn toggle() {
++    let next = !ENABLED.get();
++    if std::fs::write(appdata_file("capsule-glass.txt"), if next { "1" } else { "0" }).is_ok() {
++        ENABLED.set(next);
++        let hwnd = BAR.load(Relaxed) as HWND;
++        liquid::forget(hwnd);
++        unsafe { InvalidateRect(hwnd, null(), 0); }
++    }
++}
++
++// Only the inset body refracts. Drawing the glass out to the window boundary
++// would put the bright rim in the transparent shadow, outside the visible pill.
++pub(super) fn shape(w: i32, h: i32, pad: i32, margin: i32) -> [f32; 5] {
++    let x = (margin + pad) as f32;
++    let h = (h - pad * 2).max(1) as f32;
++    [x, x, (w - pad * 2).max(1) as f32, h, h * 0.5]
++}
++
++#[test]
++fn refracting_surface_tracks_shadow_inset() {
++    for (w,h,pad,margin) in [(460,64,8,28), (930,96,12,42), (1440,128,16,56)] {
++        let [x,y,width,height,r] = shape(w,h,pad,margin);
++        assert_eq!(x + width, (margin+w-pad) as f32);
++        assert_eq!(y + height, (margin+h-pad) as f32);
++        assert_eq!(height, r * 2.);
++        assert!(inside(pad,h/2,w,h,pad));
++        assert!(!inside(pad-1,h/2,w,h,pad));
++    }
++}
++
+ // Cached with the background. Keep glyphs and application icons above the film.
+ pub(super) unsafe fn surface(dc: HDC, rect: RECT) {
+     let h = rect.bottom;
+diff --git a/plugins/topbar/src/events.rs b/plugins/topbar/src/events.rs
+index c84d2f3..6a410be 100644
+--- a/plugins/topbar/src/events.rs
++++ b/plugins/topbar/src/events.rs
+@@ -27,6 +27,9 @@ pub(super) unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
+         mac::tick(hwnd);
+     } else if tick {
+         mac::corner_hide();
++        if dock_glass::enabled() && IsWindowVisible(hwnd) != 0 && bar_off() == 0 {
++            mac::backdrop_tick(hwnd);
++        }
+     }
+     if dock_glass::measure() {
+         let (x, w) = bar_x_w();
+diff --git a/plugins/topbar/src/fly/menus.rs b/plugins/topbar/src/fly/menus.rs
+index cb51d31..03e1b20 100644
+--- a/plugins/topbar/src/fly/menus.rs
++++ b/plugins/topbar/src/fly/menus.rs
+@@ -141,9 +141,9 @@ pub fn context_menu(x: i32) {
+     // What each row does, by its place: the numbers the match below knows (the last row closes the bar).
+     let mut ids: Vec<usize> = (0..items.len()).collect();
+     // Oxid's own settings (a program next to the bar), above the bar's
+-    let glass = if crate::mac() { std::env::current_exe().ok().map(|p| p.with_file_name("oxid-settings.exe")).filter(|p| p.exists()) } else { None };
++    let glass = if crate::mac() || crate::dock_glass::selected() { std::env::current_exe().ok().map(|p| p.with_file_name("oxid-settings.exe")).filter(|p| p.exists()) } else { None };
+     let op = i18n::style::bar_opacity();
+-    if !crate::mac() {
++    if !crate::mac() && !crate::dock_glass::enabled() {
+         // one click steps the bar through 100 / 85 / 70 / 55 / 40 %, no need to open the settings (the glass has its own)
+         items.insert(items.len() - 1, MItem::new(tf!("Прозрачность панели: {} % (сменить)", "Bar opacity: {} % (next)", ja: "バーの不透明度: {} % (次へ)", pt: "Opacidade da barra: {} % (próxima)", zh: "任务栏不透明度：{} %（切换）", op)));
+         ids.insert(ids.len() - 1, 52);
+@@ -152,6 +152,15 @@ pub fn context_menu(x: i32) {
+         items.insert(5, MItem::new(t!("Настройки Oxid", "Oxid settings", ja: "Oxid の設定", pt: "Configurações do Oxid", zh: "Oxid 设置")));
+         ids.insert(5, 50);
+     }
++    if crate::dock_glass::selected() && i18n::style::glass_cfg().liquid {
++        let label = if crate::dock_glass::enabled() {
++            t!("Выключить стекло", "Disable capsule glass", zh: "关闭胶囊折射")
++        } else {
++            t!("Включить стекло", "Enable capsule glass", zh: "开启胶囊折射")
++        };
++        items.insert(5, MItem::new(label));
++        ids.insert(5, 53);
++    }
+     // Switch the local preview without closing the bar or resetting either theme.
+     let pair = crate::appdata_file("capsule-looks.txt");
+     if crate::mac() && pair.is_file() || !crate::mac() && i18n::style::following_windows() {
+@@ -170,6 +179,7 @@ pub fn context_menu(x: i32) {
+     menu(x, None, items, move |i| unsafe {
+         let i = ids.get(i).copied().unwrap_or(usize::MAX);
+         match i {
++            53 => crate::dock_glass::toggle(),
+             51 => {
+                 use i18n::style as st;
+                 if crate::mac() {
+diff --git a/plugins/topbar/src/liquid.rs b/plugins/topbar/src/liquid.rs
+index d63b5e8..acd2739 100644
+--- a/plugins/topbar/src/liquid.rs
++++ b/plugins/topbar/src/liquid.rs
+@@ -30,6 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
+ pub(crate) enum Mat {
+     /// The dock: clear enough to see the wallpaper through.
+     Bar,
++    Capsule,
+     /// Start, menus and panels: thicker, so text over busy windows stays legible.
+     Panel,
+     /// Small labels over the dock: a plain fill, no glass (they come and go with the pointer).
+@@ -131,7 +132,7 @@ impl App for Scene {
+         // the shape is switched off (the window is exactly the shape: a shadow or a spill would be cut off square).
+         let k = self.clarity.clamp(0.0, 1.0);
+         let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+-        let mut m = if self.mat == Mat::Bar {
++        let mut m = if matches!(self.mat, Mat::Bar | Mat::Capsule) {
+             let (r, c, t) = (Material::REGULAR, Material::CLEAR, k * 0.85);
+             Material {
+                 refraction: mix(r.refraction, c.refraction, t),
+@@ -438,8 +439,8 @@ pub(crate) fn note(what: &str) {
+ /// The plain colour of a surface without glass, 0x00RRGGBB.
+ fn flat(mat: Mat, light: bool) -> u32 {
+     match (mat, light) {
+-        (Mat::Bar, true) => 0xECEEF2,
+-        (Mat::Bar, false) => 0x1E1E22,
++        (Mat::Bar | Mat::Capsule, true) => 0xECEEF2,
++        (Mat::Bar | Mat::Capsule, false) => 0x1E1E22,
+         (Mat::Panel, true) => 0xF2F3F6,
+         (Mat::Panel, false) => 0x1C1C1F,
+         (Mat::Label, true) => 0xFBFBFC,
+@@ -488,7 +489,8 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
+     }
+     let frame = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
+     let cfg = winrust_common::style::glass_cfg();
+-    let light = winrust_common::style::mac_light();
++    let capsule = mat == Mat::Capsule;
++    let light = if capsule { crate::style().light() } else { winrust_common::style::mac_light() };
+     let gpu = cfg.liquid && mat != Mat::Label;
+     if gpu {
+         warm();
+@@ -504,7 +506,7 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
+     let (vr, vb) = (vx + GetSystemMetrics(SM_CXVIRTUALSCREEN), vy + GetSystemMetrics(SM_CYVIRTUALSCREEN));
+     let scene = Area { left: wr.left - m, top: wr.top - m, right: wr.left + w + m, bottom: wr.top + h + m };
+     let need = Area { left: scene.left.max(vx), top: scene.top.max(vy), right: scene.right.min(vr), bottom: scene.bottom.min(vb) };
+-    let want = if live { Area { left: vx, right: vr, ..need } } else { need };
++    let want = if live && !capsule { Area { left: vx, right: vr, ..need } } else { need };
+     let use_gpu = gpu && ready();
+     if use_gpu {
+         let (have, shown) = CACHE.with_borrow(|c| {
+@@ -515,7 +517,7 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
+         });
+         if !have {
+             let t0 = std::time::Instant::now();
+-            let px = grab_for(hwnd, shown, want);
++            let px = grab_for(hwnd, shown || (capsule && IsWindowVisible(hwnd) != 0), want);
+             trace(if shown { "capture-behind" } else { "capture" }, t0, want.right - want.left, want.bottom - want.top);
+             CACHE.with_borrow_mut(|c| {
+                 if c.len() > 12 {
+@@ -582,7 +584,12 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
+                 }
+                 let k = 1.0 / f as f32;
+                 let (reply, got) = sync_channel(1);
+-                let job = Job { w: lw as u32, h: lh as u32, ppp: crate::SCALE.get() * k, bg, shape: [m as f32 * k, m as f32 * k, w as f32 * k, h as f32 * k, radius as f32 * k], mat, tint: cfg.tint as f32 / 100.0, clarity: cfg.clarity as f32 / 100.0, light };
++                let shape = if capsule {
++                    crate::dock_glass::shape(w, h, crate::shadow_pad(), m)
++                } else {
++                    [m as f32 * k, m as f32 * k, w as f32 * k, h as f32 * k, radius as f32 * k]
++                };
++                let job = Job { w: lw as u32, h: lh as u32, ppp: crate::SCALE.get() * k, bg, shape, mat, tint: cfg.tint as f32 / 100.0, clarity: cfg.clarity as f32 / 100.0, light };
+                 let sent = TX.get().and_then(|t| t.lock().ok()).is_some_and(|t| t.send((job, reply)).is_ok());
+                 glass = if sent { got.recv_timeout(Duration::from_millis(400)).ok().filter(|px| px.len() == (lw * lh * 4) as usize) } else { None };
+                 if glass.is_none() && FAILS.fetch_add(1, Relaxed) >= 2 {
+@@ -611,7 +618,8 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
+                     }
+                 }
+             }
+-            e.spans = cut(&mut baked, w, h, radius);
++            // The capsule applies its anti-aliased edge and shadow after painting the icons.
++            e.spans = if capsule { vec![(0, w); h as usize] } else { cut(&mut baked, w, h, radius) };
+             // on screen with glass of this size: the frame goes over to the new glass (see `fade_frame`)
+             let old = std::mem::replace(&mut e.baked, baked);
+             if e.shown && e.was.is_empty() && old.len() == e.last.len() && old.len() == frame.len() {
+@@ -625,6 +633,18 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
+     });
+ }
+ 
++/// Use the old translucent material until a real render succeeds, including on
++/// unsupported adapters and after a lost graphics device.
++pub(crate) unsafe fn capsule(hwnd: HWND, bits: *mut u32, w: i32, h: i32) -> bool {
++    if bits.is_null() || w < h || h <= 2 * crate::shadow_pad() { return false; }
++    warm();
++    if !ready() { return false; }
++    home(Some((crate::bar_x_w().0, crate::bar_top())));
++    base(hwnd, bits, w, h, h / 2, Mat::Capsule, true);
++    home(None);
++    CACHE.with_borrow(|c| c.get(&(hwnd as isize)).is_some_and(|e| e.key.gpu && e.key.mat == Mat::Capsule as u8))
++}
++
+ /// The alpha of a frame painted over `base` put right (see `present`, which also shows it): for a window that shows
+ /// its frame itself (the dock's notch, which adds its feet and fades).
+ pub(crate) unsafe fn finish(hwnd: HWND, bits: *mut u32, w: i32, h: i32) {
+@@ -662,6 +682,9 @@ pub(crate) unsafe fn present(hwnd: HWND, dc: HDC, bits: *mut u32, w: i32, h: i32
+     let t0 = std::time::Instant::now();
+     finish(hwnd, bits, w, h);
+     let frame = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
++    if hwnd == crate::BAR.load(Relaxed) as HWND && crate::dock_glass::selected() {
++        crate::dock_glass::ends(frame, w as usize, h as usize, crate::shadow_pad() as usize);
++    }
+     if let Some(file) = PICTURE.get() {
+         picture(file, frame, w, h);
+         return; // never handed to Windows: the panel stays unseen and clicks pass through where it would be
+diff --git a/plugins/topbar/src/mac.rs b/plugins/topbar/src/mac.rs
+index bb1216d..a8480ef 100644
+--- a/plugins/topbar/src/mac.rs
++++ b/plugins/topbar/src/mac.rs
+@@ -424,7 +424,7 @@ unsafe fn seen_apps() {
+ 
+ /// Once a second: when the window in front lies under the bar (or just left), the glass copies the screen again.
+ /// A maximized window never does: the bar keeps its own strip.
+-pub(crate) unsafe fn tick(hwnd: HWND) {
++pub(crate) unsafe fn backdrop_tick(hwnd: HWND) {
+     let fg = GetForegroundWindow();
+     let (mut over, mut at) = (false, [0; 4]);
+     if !fg.is_null() && fg != hwnd && IsIconic(fg) == 0 && IsWindowVisible(fg) != 0 && IsWindowVisible(hwnd) != 0 {
+@@ -443,6 +443,26 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
+         over = r.bottom - frame > b.top && r.top < b.bottom && r.right > b.left && r.left < b.right;
+         at = [r.left, r.top, r.right, r.bottom];
+     }
++    // what lies under the glass moves (a page scrolls): looked at again every other second (the setting: every one
++    // to ten, or never), not while the bar is in use. The new look is blended in, not swapped (fade.rs).
++    thread_local! { static AGE: Cell<u32> = const { Cell::new(0) }; }
++    let age = AGE.get() + 1;
++    AGE.set(age);
++    let every = i18n::style::glass_cfg().look as u32;
++    if over && every > 0 && age.is_multiple_of(every) && HOT.get() == NONE && !fly::any_open() {
++        liquid::refresh(hwnd);
++        InvalidateRect(hwnd, null(), 0);
++    }
++    let (was, was_at) = UNDER.replace((over, at));
++    if over != was || (over && at != was_at) {
++        liquid::refresh(hwnd);
++        InvalidateRect(hwnd, null(), 0);
++    }
++}
++
++pub(crate) unsafe fn tick(hwnd: HWND) {
++    backdrop_tick(hwnd);
++    let fg = GetForegroundWindow();
+     // "fill the screen" switched, or the list of exceptions changed: the strip comes or goes, the windows follow
+     thread_local! { static FIT: RefCell<Option<(bool, Vec<String>)>> = const { RefCell::new(None) }; }
+     fit_app(fg);
+@@ -455,16 +475,6 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
+         BTNS.with_borrow(|b| b.iter().flat_map(|b| &b.wins).for_each(|&w| fit_app(w)));
+     }
+     seen_apps();
+-    // what lies under the glass moves (a page scrolls): looked at again every other second (the setting: every one
+-    // to ten, or never), not while the bar is in use. The new look is blended in, not swapped (fade.rs).
+-    thread_local! { static AGE: Cell<u32> = const { Cell::new(0) }; }
+-    let age = AGE.get() + 1;
+-    AGE.set(age);
+-    let every = i18n::style::glass_cfg().look as u32;
+-    if over && every > 0 && age.is_multiple_of(every) && HOT.get() == NONE && !fly::any_open() {
+-        liquid::refresh(hwnd);
+-        InvalidateRect(hwnd, null(), 0);
+-    }
+     corner_place(hwnd);
+     // the bell's number: Windows is asked every few seconds (in a thread), the answer is counted here
+     if i18n::style::glass_cfg().bell {
+@@ -479,11 +489,6 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
+             InvalidateRect(hwnd, null(), 0);
+         }
+     }
+-    let (was, was_at) = UNDER.replace((over, at));
+-    if over != was || (over && at != was_at) {
+-        liquid::refresh(hwnd);
+-        InvalidateRect(hwnd, null(), 0);
+-    }
+ }
+ 
+ /// An app starts (or asks for attention): its icon bounces until a window shows up (at most a few seconds).
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index 4895480..0889350 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -1129,7 +1129,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             place(hwnd);
+         }
+         // the wallpaper changed: the glass shows the new one (a moment later, once it is on screen)
+-        WM_SETTINGCHANGE if wp == 0x14 && mac_dock() => {
++        WM_SETTINGCHANGE if wp == 0x14 && (mac_dock() || dock_glass::enabled()) => {
+             SetTimer(hwnd, 43, 700, None);
+         }
+         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
+diff --git a/plugins/topbar/src/paint.rs b/plugins/topbar/src/paint.rs
+index 0107e4b..83f7722 100644
+--- a/plugins/topbar/src/paint.rs
++++ b/plugins/topbar/src/paint.rs
+@@ -496,7 +496,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
+     let (bmp, bits) = if style().glass() { mac::dib(wdc, cr.right, h) } else { back_buffer(wdc, cr.right, h, dock() || alpha < 255) };
+     let old = SelectObject(dc, bmp);
+     let _frame = style().glass().then(|| liquid::frame(dc, bits, cr.right, h));
+-    let bg = if style().glass() {
++    let capsule = dock_glass::enabled() && liquid::capsule(hwnd, bits, cr.right, h);
++    let bg = if capsule {
++        Vec::new()
++    } else if style().glass() {
+         let _b = liquid::Span::new("  bar-base");
+         // the glass is made for where the bar stands, also while it slides in or out
+         liquid::home(mac_dock().then(|| (bar_x_w().0, bar_top())));
+@@ -719,7 +722,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
+     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+     }
+ 
+-    if style().glass() {
++    if capsule || style().glass() {
+         liquid::present(hwnd, dc, bits, cr.right, h);
+     } else {
+         present(hwnd, wdc, dc, bits, &bg, cr, alpha);

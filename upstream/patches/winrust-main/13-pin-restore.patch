@@ -1,0 +1,161 @@
+diff --git a/plugins/topbar/src/pins.rs b/plugins/topbar/src/pins.rs
+index 638474c..3548da2 100644
+--- a/plugins/topbar/src/pins.rs
++++ b/plugins/topbar/src/pins.rs
+@@ -52,14 +52,10 @@ pub(super) unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
+         // The unpinned list holds the resolved key (unpin() reads it from that same file), so it is checked after resolving.
+         if key.0.ends_with(".lnk") {
+             let real = PathBuf::from(&key.0);
+-            // Windows still lists this pin but its file is gone (deleted by hand or a cleaner): bring back our last copy
+-            if !real.is_file() {
+-                if let Some(bk) = real.file_name().map(|n| appdata_file(r"topbar-taskband\backup").join(n)).filter(|b| b.is_file()) {
+-                    let _ = std::fs::copy(bk, &real);
+-                }
+-            }
++            // A stale shell entry is not permission to recreate a shortcut in the user's profile.
++            if !real.is_file() { continue; }
+             let rk = pin_key(&wide(&real.to_string_lossy()));
+-            if real.is_file() && !rk.0.is_empty() && !gone.contains(&key_line(&rk)) {
++            if !rk.0.is_empty() && !gone.contains(&key_line(&rk)) {
+                 out.push((rk, real));
+             }
+             continue;
+@@ -86,19 +82,23 @@ pub(super) unsafe fn load_pins() {
+     let dir = PathBuf::from(appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+     let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
+     files.sort();
+-    // keep a copy of every pin shortcut, for taskband_links() to restore from (copies of pins removed in Windows are harmless: only a pin Windows still lists is restored)
+-    let bk = appdata_file(r"topbar-taskband\backup");
+-    let _ = std::fs::create_dir_all(&bk);
+-    for f in &files {
+-        if let Some(n) = f.file_name() {
+-            let _ = std::fs::copy(f, bk.join(n));
+-        }
+-    }
++    let removed = std::fs::read_to_string(unpinned_file()).unwrap_or_default();
+     files.sort_by_key(|f| std::cmp::Reverse(lnk_uses(f))); // most used first (stable: ties stay alphabetical)
+     // the Windows taskbar's own order (#90) and the pins that have no file in the folder (#93)
+     let fav = taskband_links();
+     let key_of = |f: &PathBuf| pin_key(&wide(&f.to_string_lossy()));
+     let mut keys: Vec<_> = files.iter().map(key_of).collect();
++    // Explicit pins made by this Dock live separately from Windows' pins.
++    let mut own: Vec<_> = std::fs::read_dir(pin_dir()).into_iter().flatten().flatten()
++        .map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
++    own.sort();
++    for f in own {
++        let k = key_of(&f);
++        if !k.0.is_empty() && !keys.contains(&k) {
++            keys.push(k);
++            files.push(f);
++        }
++    }
+     for (k, f) in &fav {
+         if !keys.contains(k) {
+             keys.push(k.clone());
+@@ -106,11 +106,13 @@ pub(super) unsafe fn load_pins() {
+         }
+     }
+     let at: HashMap<PathBuf, usize> = files.iter().cloned().zip(&keys).map(|(f, k)| (f, fav.iter().position(|(fk, _)| fk == k).unwrap_or(usize::MAX))).collect();
++    // Explorer's TaskBar directory bypasses the FavoritesResolve filter. Filter the union.
++    let mut files: Vec<_> = files.into_iter().zip(keys).filter_map(|(f, k)| (!pin_removed(&removed, &k)).then_some(f)).collect();
+     files.sort_by_key(|f| at[f]); // stable: pins the taskbar does not list keep the most-used order, after the listed ones
+     // an order the user set (Move left / right) wins; pins not in it keep the order above, after the listed ones
+     let order: Vec<String> = std::fs::read_to_string(pin_order_file()).unwrap_or_default().lines().map(|l| l.to_lowercase()).collect();
+     files.sort_by_key(|f| order.iter().position(|n| *n == f.file_name().unwrap_or_default().to_string_lossy().to_lowercase()).unwrap_or(usize::MAX));
+-    let suppressed = std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().any(|s| s == file_manager::UNPINNED);
++    let suppressed = removed.lines().any(|s| s == file_manager::UNPINNED);
+     PINS.set(load_pin_files(files, replacement.as_deref(), suppressed));
+     // topbar-taskband\pins.log: one line per pin, problems marked, so a blank icon or a dead pin shows up without looking at the bar
+     let log: String = PINS.with_borrow(|p| p.iter().map(|x| format!("{}{} | {} {}\n", if x.icon.is_null() { "NO-ICON " } else { "" }, if !x.target.is_empty() && !std::path::Path::new(&x.target).exists() { "MISSING-TARGET" } else { "ok" }, x.target, x.args)).collect());
+@@ -178,7 +180,44 @@ pub(super) fn pin_of_other_exe(target: &str, args: &str, aumid: &str, exe: &str,
+ }
+ 
+ pub(super) fn pin_dir() -> PathBuf {
+-    appdata_file(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
++    // Older builds stored transient links here under a mirror of the Explorer path.
++    // Never import those stale command lines as user-selected pins.
++    appdata_file(r"topbar-taskband\local")
++}
++
++fn pin_removed(text: &str, key: &(String, String)) -> bool {
++    let line = key_line(key);
++    !key.0.is_empty() && text.lines().any(|s| s == line)
++}
++
++fn record_unpin(text: &str, key: &(String, String)) -> String {
++    let line = key_line(key);
++    let mut result: String = text.lines().filter(|s| *s != line).map(|s| format!("{s}\n")).collect();
++    result.push_str(&line);
++    result.push('\n');
++    result
++}
++
++#[cfg(test)]
++mod pin_restore {
++    use super::*;
++    #[test]
++    fn stale_link_and_duplicate_records_stay_hidden() {
++        let k = (r"c:\programs\gone.exe".to_owned(), String::new());
++        let t = record_unpin("keep|\r\n", &k);
++        let twice = record_unpin(&format!("{t}{}\n", key_line(&k)), &k);
++        assert_eq!(t, twice);
++        assert!(pin_removed(&twice, &k));
++        assert!(twice.starts_with("keep|\n"));
++    }
++    #[test]
++    fn removing_one_profile_does_not_hide_another() {
++        let k = ("browser.exe".to_owned(), "profile a".to_owned());
++        let text = record_unpin("", &k);
++        assert!(!pin_removed(&text, &(k.0.clone(), "profile b".into())));
++        assert!(pin_removed(&text, &k));
++        assert!(!pin_removed("", &k));
++    }
+ }
+ 
+ pub(super) fn set_manager_unpinned(unpin: bool) -> bool {
+@@ -201,16 +240,22 @@ pub(super) unsafe fn unpin(i: usize) {
+         return;
+     }
+     let n = p.lnk.iter().position(|&c| c == 0).unwrap_or(p.lnk.len());
+-    // remembered, or the next start would bring it back from the Windows taskbar's list
+     let key = pin_key(&p.lnk);
+-    if !key.0.is_empty() {
+-        let mut t = std::fs::read_to_string(unpinned_file()).unwrap_or_default();
+-        t.push_str(&key_line(&key));
+-        t.push('\n');
+-        let _ = std::fs::create_dir_all(appdata_file("topbar-taskband"));
+-        let _ = std::fs::write(unpinned_file(), t);
++    let path = PathBuf::from(String::from_utf16_lossy(&p.lnk[..n]));
++    let owned = path.parent() == Some(pin_dir().as_path());
++    let saved = if key.0.is_empty() {
++        owned
++    } else {
++        let old = std::fs::read_to_string(unpinned_file()).unwrap_or_default();
++        std::fs::create_dir_all(appdata_file("topbar-taskband")).is_ok()
++            && std::fs::write(unpinned_file(), record_unpin(&old, &key)).is_ok()
++    };
++    if !saved {
++        PINS.with_borrow_mut(|pins| pins.insert(i, p));
++        return;
+     }
+-    let _ = std::fs::remove_file(String::from_utf16_lossy(&p.lnk[..n]));
++    if owned { let _ = std::fs::remove_file(path); }
++    save_pin_order();
+     DestroyIcon(p.icon);
+ }
+ 
+@@ -284,12 +329,13 @@ pub(super) unsafe fn pin_exe(path: &str, args: &str) {
+     };
+     if ok.is_some() {
+         // pinned again: no longer on the unpinned list
+-        let line = key_line(&(exe.to_string(), args.to_lowercase()));
++        let line = key_line(&pin_key(&lnk));
+         if let Ok(t) = std::fs::read_to_string(unpinned_file()) {
+             let _ = std::fs::write(unpinned_file(), t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
+         }
+         let icon = lnk_icon(&lnk, exe);
+         PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid: String::new(), icon, file_manager: manager.is_some() }));
++        save_pin_order();
+     }
+ }
+ 

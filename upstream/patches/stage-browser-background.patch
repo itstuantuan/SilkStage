@@ -1,0 +1,152 @@
+diff --git a/stage_mgr_go/internal/app/app.go b/stage_mgr_go/internal/app/app.go
+index 6b54a9b..734653c 100644
+--- a/stage_mgr_go/internal/app/app.go
++++ b/stage_mgr_go/internal/app/app.go
+@@ -187,6 +187,7 @@ type App struct {
+ 
+ 	refreshTimer *time.Timer
+ 	coverTimer   *time.Timer
++	zoomTimer    *time.Timer
+ 	fg           struct {
+ 		h     winapi.HWND
+ 		tries int
+@@ -691,6 +692,9 @@ func (a *App) refresh() {
+ 	}
+ 	a.reparkEscaped()
+ 	a.windows = a.cat.Windows()
++	if a.recoverMissedSwitch() {
++		return
++	}
+ 	if a.followMoved() {
+ 		return
+ 	}
+diff --git a/stage_mgr_go/internal/app/background.go b/stage_mgr_go/internal/app/background.go
+new file mode 100644
+index 0000000..f6f3ff6
+--- /dev/null
++++ b/stage_mgr_go/internal/app/background.go
+@@ -0,0 +1,49 @@
++package app
++
++import (
++	"github.com/e1roy/stage_manager_for_windows/internal/catalog"
++	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
++	"time"
++)
++
++// A browser can reapply its maximized bounds during or after a switch.
++// Check the live stage before correcting a stale location event.
++func (a *App) correctBackground(windows []catalog.Window) {
++	if !a.ready || a.quitting || !a.settings.HideInactive || a.peek != 0 || a.drag != nil || len(a.minimizing) != 0 || len(a.queued) != 0 {
++		return
++	}
++	for _, w := range windows {
++		if !a.park.IsParked(w.HWND) || w.HWND == a.fg.h {
++			continue
++		}
++		d := a.displayOf(w)
++		if d == nil || !a.managed(d) || d.model.OnStage(w.App) {
++			continue
++		}
++		if pid, _ := winapi.ProcessID(w.HWND); pid == w.PID {
++			a.park.CorrectMaximized(w.HWND)
++		}
++	}
++}
++
++// The first foreground notification can be missed. Only follow an actual
++// focus change to a parked app, never an intentional clear (Win+D).
++func (a *App) recoverMissedSwitch() bool {
++	if !a.settings.HideInactive || a.drag != nil || a.fg.h != 0 || a.fg.timer != nil || len(a.queued) != 0 {
++		return false
++	}
++	fg := winapi.Foreground()
++	if fg == 0 || fg == a.fg.prev || !a.park.IsParked(fg) || winapi.IsIconic(fg) {
++		return false
++	}
++	w, ok := a.listed(fg)
++	if !ok || !w.Foreground {
++		return false
++	}
++	d := a.displayOf(w)
++	if d == nil || !a.managed(d) || d.model.Empty() || d.model.OnStage(w.App) || d.model.Settling(time.Now()) {
++		return false
++	}
++	a.onForeground(fg)
++	return true
++}
+diff --git a/stage_mgr_go/internal/app/events.go b/stage_mgr_go/internal/app/events.go
+index ebe730d..a6ff534 100644
+--- a/stage_mgr_go/internal/app/events.go
++++ b/stage_mgr_go/internal/app/events.go
+@@ -528,6 +528,16 @@ func (a *App) onWinEvent(event uint32, h winapi.HWND) {
+ 		if a.drag != nil && h == a.drag.h {
+ 			a.dragOver()
+ 		}
++		// A maximized browser can undo the move after the flight. Coalesce
++		// location changes, giving a real switch back time to take priority.
++		if a.zoomTimer == nil && a.park.IsParked(h) && winapi.IsZoomed(h) && winapi.OnAnyMonitor(winapi.WindowRect(h)) {
++			a.zoomTimer = after(65*time.Millisecond, func() {
++				a.zoomTimer = nil
++				if !a.busy() {
++					a.correctBackground(a.windows)
++				}
++			})
++		}
+ 		// Moves of parked windows are ours. Others only matter for whether
+ 		// a floating strip is covered.
+ 		if !a.park.IsParked(h) && a.settings.Mode == settings.Floating && a.coverTimer == nil && winapi.Root(h) == h {
+diff --git a/stage_mgr_go/internal/app/switch.go b/stage_mgr_go/internal/app/switch.go
+index 7ae954c..3493123 100644
+--- a/stage_mgr_go/internal/app/switch.go
++++ b/stage_mgr_go/internal/app/switch.go
+@@ -292,6 +292,7 @@ func (h *handover) land() {
+ 		// the window they stay under: they come home on top, and it goes back
+ 		// above them in the same raise, not in one of its own that would race
+ 		// with theirs.
++		h.a.correctBackground(h.departing)
+ 		h.a.park.UnparkUnder(h.front, parked...)
+ 		if h.activate && !h.early && h.focus != 0 {
+ 			ok := winapi.Activate(h.focus)
+diff --git a/stage_mgr_go/internal/parking/parking.go b/stage_mgr_go/internal/parking/parking.go
+index b358ec4..65c9d9b 100644
+--- a/stage_mgr_go/internal/parking/parking.go
++++ b/stage_mgr_go/internal/parking/parking.go
+@@ -62,6 +62,7 @@ type parked struct {
+ 	Spot        winapi.Point // where it waits
+ 	Owner       winapi.HWND  // the window it went with, for a dialog
+ 	At          time.Time
++	retriedZoom bool // bound the immediate retry even if an app insists on snapping back
+ 	retriedEdge bool // at most one correction per parking cycle
+ }
+ 
+@@ -477,6 +478,29 @@ func (s *Service) RestoreAll() {
+ 	s.save()
+ }
+ 
++// CorrectMaximized closes the gap before CollectEscaped can safely run.
++// Reuse the original spot and home: a browser may have just snapped to a
++// different monitor. One retry per departure, never during a peek or return.
++func (s *Service) CorrectMaximized(h winapi.HWND) bool {
++	p, ok := s.parked[h]
++	if !ok || s.closed || s.lifted[h] || p.Owner != 0 || p.retriedZoom ||
++		!winapi.IsWindowVisible(h) || winapi.IsIconic(h) || !winapi.IsZoomed(h) ||
++		winapi.ClassName(h) != "Chrome_WidgetWin_1" || !winapi.OnAnyMonitor(winapi.WindowRect(h)) ||
++		catalog.RootOwner(winapi.Foreground()) == h {
++		return false
++	}
++	// Bypass a second WM_WINDOWPOSCHANGING clamp on this retry only.
++	p.retriedZoom = true
++	s.parked[h] = p
++	if !winapi.SetWindowPos(h, 0, p.Spot.X, p.Spot.Y, 0, 0, moveFlags|winapi.SwpNoSendChanging) {
++		return false
++	}
++	p.At = time.Now()
++	s.parked[h] = p
++	s.logf("corrected maximized window %x to %v", h, p.Spot)
++	return true
++}
++
+ // CollectEscaped forgets windows that closed and returns the parked
+ // windows something else moved back onto the desktop, as Windows does when
+ // it re-maximizes windows after the work area changes.

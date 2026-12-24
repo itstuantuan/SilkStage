@@ -1,0 +1,34 @@
+deskfold.exe
+magpie-windows-amd64.exe
+busy magpie.exe
+yolo-panel-desktop.exe
+claude-guard.exe
+codex.exe
+deepseek harness.exe
+minimax code.exe
+qoder.exe
+cloudmusic.exe
+weixin.exe
+qq.exe
+orca.exe
+telegram.exe
+discord.exe
+chatgpt.exe
+douyin_tray.exe
+antigravity.exe
+ego.exe
+clash-verge.exe
+explorer.exe
+wpods.exe
+geminiapplauncher.exe
+stagemanagerforwindows.exe
+mosmos.exe
+listary.exe
+snipaste.exe
+tailremote.exe
+tailscale-ipn.exe
+easy-unlocker.exe
+capy.exe
+obs64.exe
+kettu.exe
+sodamusic.exe

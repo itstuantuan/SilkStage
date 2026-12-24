@@ -1,0 +1,27 @@
+01-95f5ce9  topbar: no crash on app IDs that end in a non-ASCII character
+02-ef0fce2  Reveal the bar while Start is open over fullscreen windows
+03-a9983ff  Follow Windows app theme changes live and match Task Manager caption to content
+04-adee99d  Prefer playing media sessions and add island settings, playback expansion and solid controls
+05-649bf13  Use custom dock background brightness for light controls
+06-53b9614  Restore contrast for faint monochrome taskbar and tray icons
+07-310b9fe  Offer a fixed-width CPU history graph with a live percentage tooltip
+08-35e53e2  Trim unused space around the clock and single-character layout indicators
+09-0a9792d  Coalesce pointer wakeups and defer media controls until the artwork clears
+10-706219d  Local island profile: desktop focus, glass, QQ Music transport and timed lyrics
+11-f9d86f0  personal: opt in to original Cindy artwork and a size-specific panel icon
+12-e37a649  Personal music capsule: NetEase playback fallback, timed lyric motion and player artwork
+13-01a6275  Balance expanded media content around visible edges
+14-25a049d  Tray: clear the previous notification icon highlight on pointer exit
+15-2cb5269  Personal: keep Follow Windows when adjusting dock opacity
+16-5272a71  Pace island frames against monotonic deadlines and eliminate redundant source text
+17-7906aac  Personal: keep the island compact on track changes and cycle playback colors and motion
+18-97efeb3  Personal: translucent glass dock surface and rounded ends
+19-1012917  Personal: adaptive capsule and ordered visible tray
+20-a410987  Personal: month-day clock, wider spacing and faster music visualization
+21-9a0bf73  Personal: float dock and fold network into volume
+22-notification-area  Native shortcuts, IME settings and compact hover geometry
+standalone.patch  Per-user settings and isolated files
+native-panels.patch  Windows quick settings, mixer, Bluetooth, calendar and input
+media-events.patch  Coalesce duplicate media events and reduce steady-state playback redraws
+chrome-profiles.patch  Group the default Chrome profile with its launcher and use local profile icons
+24-tray-flicker  Tray: avoid rebuilding menu for icon-only animation frames

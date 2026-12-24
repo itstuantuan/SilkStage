@@ -1,0 +1,1055 @@
+diff --git a/plugins/topbar/src/buttons.rs b/plugins/topbar/src/buttons.rs
+index 2d9bcef..e68bf43 100644
+--- a/plugins/topbar/src/buttons.rs
++++ b/plugins/topbar/src/buttons.rs
+@@ -471,9 +471,10 @@ pub(super) fn tray_highlight_matches_ime_across_the_row() {
+     }
+ }
+ 
+-pub(super) fn tray_gap() -> i32 { sc(if dock() { 32 } else { 8 }) }
++pub(super) fn tray_gap() -> i32 { sc(if menubar::on() { 12 } else if dock() { 32 } else { 8 }) }
+ 
+-pub(super) fn layout(w: i32) -> Layout {
++pub(super) fn layout(w: i32) -> Layout { layout_for(w,false) }
++pub(super) fn layout_for(w: i32, upper:bool) -> Layout {
+     if mac_dock() {
+         // the dock: apps from the left in even cells, the right group at the right end as in the other styles
+         let pad = mac::pad();
+@@ -495,8 +496,8 @@ pub(super) fn layout(w: i32) -> Layout {
+         return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, btn_x, btn_w, edge: false };
+     }
+     let gap = sc(4);
+-    let end = w - if dock() { sc(18) + shadow_pad() } else { sc(6) };
+-    let clock = (end - clock_w(), end);
++    let end = w - if upper {sc(9)+menubar::inset()} else if dock() { sc(18) + shadow_pad() } else { sc(6) };
++    let clock = (end - if upper {menubar::time_width()}else{clock_w()}, end);
+     let power = if power_keys().is_empty() {
+         (clock.0, clock.0)
+     } else {
+@@ -505,6 +506,7 @@ pub(super) fn layout(w: i32) -> Layout {
+     let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
+     let wid = (sys.0 - widgets::width() - ime_width(), sys.0);
+     let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
++    let apps = if menubar::on() && !upper { (end-menubar::drawer_width(),end) } else { apps };
+     let sl = i18n::style::start_left();
+     let btns_len = primary_n() as i32;
+     let lead = lead_keys().len() as i32;
+@@ -617,6 +619,33 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+         if vert() { by <= 0 } else { bx <= 0 }
+     };
+     let first = || slot_key(0, lead_keys(), opt(Opt::StartFirst) != 0, sl);
++    if x >= l.apps.0 {
++        return if menubar::on() {if x>=l.apps.1 {NONE} else if x>=l.apps.1-menubar::button_width() {POCKET} else {DRAWER}} else {status_hit(&l,x)};
++    }
++    if !l.btn_x.is_empty() {
++        let lead_n = l.lead + i32::from(!sl);
++        let d = x - l.x0;
++        if d < 0 {
++            return if corner { first() } else { NONE };
++        }
++        let slot = d / (l.bw + l.gap);
++        if slot < lead_n {
++            return if d % (l.bw + l.gap) >= l.bw { NONE } else { slot_key(slot, lead_keys(), opt(Opt::StartFirst) != 0, sl) };
++        }
++        for i in 1..l.btn_x.len() {
++            let bx = l.btn_x[i];
++            if x >= bx && x < bx + l.btn_w[i] {
++                return i as i32;
++            }
++        }
++        return NONE;
++    }
++    let n = primary_n() as i32 + l.lead - i32::from(sl);
++    let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
++    if d < 0 && corner && n > 0 { first() } else if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
++}
++
++pub(super) unsafe fn status_hit(l:&Layout,x:i32)->i32{
+     if x >= l.clock.1 {
+         return SHOWDESK;
+     }
+@@ -643,25 +672,5 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+         // no chevron when nothing is hidden: the first kept icon then sits in its slot
+         return TAPP + (x - l.apps.0) / sc(24) + i32::from(!tray::chevron_shown());
+     }
+-    if !l.btn_x.is_empty() {
+-        let lead_n = l.lead + i32::from(!sl);
+-        let d = x - l.x0;
+-        if d < 0 {
+-            return if corner { first() } else { NONE };
+-        }
+-        let slot = d / (l.bw + l.gap);
+-        if slot < lead_n {
+-            return if d % (l.bw + l.gap) >= l.bw { NONE } else { slot_key(slot, lead_keys(), opt(Opt::StartFirst) != 0, sl) };
+-        }
+-        for i in 1..l.btn_x.len() {
+-            let bx = l.btn_x[i];
+-            if x >= bx && x < bx + l.btn_w[i] {
+-                return i as i32;
+-            }
+-        }
+-        return NONE;
+-    }
+-    let n = primary_n() as i32 + l.lead - i32::from(sl);
+-    let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
+-    if d < 0 && corner && n > 0 { first() } else if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
++    NONE
+ }
+diff --git a/plugins/topbar/src/custom_island.rs b/plugins/topbar/src/custom_island.rs
+index 6613035..46434e6 100644
+--- a/plugins/topbar/src/custom_island.rs
++++ b/plugins/topbar/src/custom_island.rs
+@@ -155,7 +155,7 @@ fn dims(s: Size, playing: bool, has_media: bool) -> (f32, f32) {
+     let (w,h) = if personal::prefs().enabled {
+         match s {
+             Size::Expanded if has_media => (368.,152.),
+-            Size::Compact if has_media => (252.,36.),
++            Size::Compact if has_media => (312.,36.),
+             Size::Compact => (112.,34.),
+             _ => (w,h),
+         }
+@@ -331,6 +331,8 @@ unsafe fn step() -> bool {
+         let keep_open = playing && !s.folded && crate::opt(Opt::IslandKeepOpen) != 0;
+         let size = target(s.hover, s.pinned || keep_open, s.folded, t < s.peek_until, slim_allowed(), playing);
+         let size = if prefs.enabled {personal::size(size, focus, s.hover, prefs.hover_only)} else { size };
++        // Keep a clock at rest. An explicit fold and true fullscreen still take priority.
++        let size = if prefs.enabled && !s.folded && size == Size::Slim { Size::Compact } else { size };
+         let (tw, th) = dims(size, playing, m.is_some());
+         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
+         let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
+diff --git a/plugins/topbar/src/fullscreen.rs b/plugins/topbar/src/fullscreen.rs
+index 4b0289a..8f1c8a1 100644
+--- a/plugins/topbar/src/fullscreen.rs
++++ b/plugins/topbar/src/fullscreen.rs
+@@ -182,7 +182,7 @@ pub(super) fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> b
+ 
+ /// The hidden icons are open, or a menu (a tray app's) is: auto-hide waits (#345).
+ pub(super) unsafe fn tray_in_use() -> bool {
+-    IsWindowVisible(TRAYFLY.get()) != 0 || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0
++    menubar::visible() || IsWindowVisible(TRAYFLY.get()) != 0 || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0
+ }
+ 
+ /// A window in the way of a bar at `bar` ([left, top, right, bottom]). Our file manager and the desktop share a class
+@@ -308,6 +308,7 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
+     if DESK_HIDE.swap(desk, Relaxed) != desk {
+         bar_anim(hwnd);
+     }
++    menubar::visibility(fs);
+     if FULLSCREEN.swap(fs, Relaxed) != fs {
+         island::wake(); // hides over a fullscreen app, comes back after it
+         if fs {
+diff --git a/plugins/topbar/src/island/personal/player.rs b/plugins/topbar/src/island/personal/player.rs
+index 768978e..1462d17 100644
+--- a/plugins/topbar/src/island/personal/player.rs
++++ b/plugins/topbar/src/island/personal/player.rs
+@@ -102,7 +102,7 @@ pub(in crate::custom_island) unsafe fn paint(
+             line.as_ref().map_or(title, |l| l.text.as_str()),
+             RECT {
+                 left: sc(39),
+-                right: w - sc(39),
++                right: w - sc(99),
+                 top: 0,
+                 bottom: h,
+             },
+@@ -111,7 +111,11 @@ pub(in crate::custom_island) unsafe fn paint(
+             line.as_ref(),
+             phase,
+         );
+-        motion::wave(dc, w - sc(31), mid, phase, accent, m.playing);
++        motion::wave(dc, w - sc(91), mid, phase, accent, m.playing);
++        let edge = w - sc(62);
++        round_fill(dc, RECT{left:edge,top:mid-sc(7),right:edge+sc(1).max(1),bottom:mid+sc(7)},mix(ink,pal().bg,0.75),1.);
++        SelectObject(dc, fonts.small);
++        text(dc, &clock_texts().0, RECT{left:edge+sc(3),top:0,right:w-sc(9),bottom:h},ink,DT_CENTER);
+     } else {
+         let shift = sc(8) - ((1. - progress) * sc(8) as f32) as i32;
+         // Balance visible ink, not the empty box formerly occupied by a 40-DIP control.
+@@ -125,7 +129,7 @@ pub(in crate::custom_island) unsafe fn paint(
+             title,
+             RECT {
+                 left: sc(68),
+-                right: w - sc(55),
++                right: w - sc(96),
+                 top: top - sc(2),
+                 bottom: top + sc(19),
+             },
+@@ -138,7 +142,7 @@ pub(in crate::custom_island) unsafe fn paint(
+             &m.artist,
+             RECT {
+                 left: sc(68),
+-                right: w - sc(55),
++                right: w - sc(96),
+                 top: top + sc(19),
+                 bottom: top + sc(37),
+             },
+@@ -146,8 +150,9 @@ pub(in crate::custom_island) unsafe fn paint(
+             DT_LEFT,
+         );
+         if m.playing {
+-            motion::wave(dc, w - sc(41), top + sc(18), phase, accent, true)
++            motion::wave(dc, w - sc(88), top + sc(18), phase, accent, true)
+         }
++        text(dc,&clock_texts().0,RECT{left:w-sc(65),top,right:w-sc(15),bottom:top+sc(36)},ink,DT_CENTER);
+         let pos = track.position(m.playing);
+         if let Some(lyric) = line {
+             SelectObject(dc, fonts.semi);
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index 0889350..a953836 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -52,6 +52,8 @@ mod notif; // notifications under the calendar
+ mod rem; // reminders of the calendar
+ mod shelf; // the notch a dock that got out of the way leaves at the bottom edge
+ mod custom_island;
++mod menubar;
++mod music_menu;
+ mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
+ mod dock_glass;
+ mod thumbs;
+@@ -174,6 +176,8 @@ const POW_R: i32 = -15; // Restart button next to the clock (#173)
+ const POW_S: i32 = -16; // Shut down button
+ const CPU_METER: i32 = -18;
+ const DOUBAO_IME: i32 = -19;
++const DRAWER: i32 = -20;
++const POCKET: i32 = -21;
+ const DOUBAO_SETTINGS: &str = r"C:\Program Files\DoubaoIME\bootstrap\SettingsLauncher.exe";
+ thread_local! {
+     static IME_ICON: Cell<HICON> = const { Cell::new(null_mut()) };
+@@ -614,6 +618,8 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+             }
+         }
+         // left: the language picker; right: straight to the next one (Win+Space is explorer's, gone under rs-shell)
++        DRAWER => menubar::drawer_click(left),
++        POCKET => menubar::toggle(),
+         DOUBAO_IME => { let _ = i18n::launch::program(DOUBAO_SETTINGS); }
+         LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
+         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
+@@ -773,6 +779,8 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
+         SEARCH | TASKVIEW if mac_dock() => mac::lead_cx(h),
+         BELL => mac::bell_x(l) + mac::bell_w() / 2,
+         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
++        DRAWER => l.apps.0+menubar::folder_width()/2,
++        POCKET => l.apps.1-menubar::button_width()/2,
+         CLOCK => (l.clock.0 + l.clock.1) / 2,
+         SHOWDESK => l.clock.1 + sc(3),
+         POW_R | POW_S | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
+@@ -990,6 +998,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             // window events since the last look (win_event): one refresh for the whole burst
+             KillTimer(hwnd, 8);
+             WIN_DIRTY.set(false);
++            menubar::refresh();
+             hide_taskbar_if_shown();
+             refresh_windows();
+             keep_in_place(hwnd); // content-fit sizing follows opened, closed, or retitled app buttons immediately
+@@ -1001,6 +1010,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
+             refresh_status();
+             note_front();
++            menubar::refresh();
+             if widgets::poll() {
+                 if HOT.get() == CPU_METER && IsWindowVisible(TIPWND.get()) != 0 {
+                     show_tip(widgets::cpu_tip(), tip_cx(&bar_layout(hwnd), CPU_METER));
+@@ -1136,6 +1146,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
+         }
+         WM_DESTROY => {
++            menubar::close();
+             lang::stop();
+             let mut ab: APPBARDATA = zeroed();
+             ab.cbSize = size_of::<APPBARDATA>() as u32;
+diff --git a/plugins/topbar/src/menubar.rs b/plugins/topbar/src/menubar.rs
+new file mode 100644
+index 0000000..5fcd2e1
+--- /dev/null
++++ b/plugins/topbar/src/menubar.rs
+@@ -0,0 +1,405 @@
++//! The Dock owns one non-activating tray palette. It never reserves desktop space.
++use super::*;
++
++thread_local! {
++ static STRIP: Cell<HWND> = const {Cell::new(null_mut())};
++ static OVER: Cell<i32> = const {Cell::new(NONE)};
++ static TIP_UP: Cell<bool> = const {Cell::new(false)};
++ static RETURN_TO: Cell<HWND> = const {Cell::new(null_mut())};
++ static OPEN_AT: Cell<u64> = const {Cell::new(0)};
++}
++pub(super) fn window() -> HWND {
++    STRIP.get()
++}
++pub(super) fn on() -> bool {
++    !window().is_null() && dock_glass::selected()
++}
++pub(super) fn showing_tip() -> bool {
++    TIP_UP.get()
++}
++pub(super) unsafe fn visible() -> bool {
++    on() && IsWindowVisible(window()) != 0
++}
++unsafe fn bounds() -> RECT {
++    let mut r=RECT::default();
++    GetWindowRect(window(), &mut r);
++    r
++}
++pub(super) unsafe fn contains(x:i32,y:i32)->bool {
++    let r=bounds();
++    x>=r.left && x<r.right && y>=r.top && y<r.bottom
++}
++pub(super) unsafe fn above(h:i32) -> i32 {
++    (bounds().top-sc(7)-h).max(sc(4))
++}
++pub(super) fn time_width() -> i32 {
++    sc(56)
++}
++
++fn slots(width: i32, reserved: i32, island: i32, pitch: i32) -> usize {
++    ((width / 2 - reserved - island) / pitch.max(1)).clamp(0, 85) as usize
++}
++pub(super) fn capacity() -> usize {
++    // Preserve access via overflow when the island expands or space runs low.
++    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
++    let other = sc(14 + 24 + 32 * power_keys().len() as i32)
++        + sys_w()
++        + widgets::width()
++        + ime_width()
++        + time_width();
++    slots(sw, other, sc(195), sc(24))
++}
++pub(super) fn drawer() -> Option<usize> {
++    TAPPS.with_borrow(|t| t.iter().position(|i| !i.hidden && i.key == "deskfold.exe"))
++}
++pub(super) fn folder_width() -> i32 {
++    if drawer().is_some() {
++        icon_px() + sc(6)
++    } else {
++        0
++    }
++}
++pub(super) fn button_width() -> i32 { icon_px()+sc(6) }
++pub(super) fn drawer_width() -> i32 { folder_width()+button_width() }
++pub(super) unsafe fn drawer_click(left: bool) {
++    let t = drawer()
++        .and_then(|ix| TAPPS.with_borrow(|v| v.get(ix).map(|i| (i.hwnd, i.uid, i.cb, i.ver))));
++    if let Some(t) = t {
++        tray_click(t, left)
++    }
++}
++// Keep hover neutral and show an open palette through reversed contrast.
++unsafe fn draw_more(dc:HDC,cx:i32,mid:i32,active:bool,hover:f32) {
++    let light=style().light();
++    let paper=rgb(248,249,251);
++    let graphite=rgb(42,45,51);
++    let (ink,negative)=if light {(graphite,paper)} else {(paper,graphite)};
++    let circle=|x:i32,r:i32|RECT{left:x-r,top:mid-r,right:x+r,bottom:mid+r};
++    let r=sc(13);
++    if active {
++        fill(dc,circle(cx,r),ink,r*2);
++    } else if hover>0.01 {
++        fill(dc,circle(cx,r),mix(pal().bg,ink,0.105*hover),r*2);
++    }
++    let dot=sc(2).max(1);
++    for x in [cx-sc(6),cx,cx+sc(6)] {
++        fill(dc,circle(x,dot),if active {negative} else {ink},dot*2);
++    }
++}
++
++pub(super) fn inset()->i32 {sc(5)}
++pub(super) unsafe fn draw_drawer(dc: HDC, l: &Layout, mid: i32, hot: i32) {
++
++    let x = l.apps.0 - sc(6);
++    fill(
++        dc,
++        RECT {
++            left: x,
++            right: x + sc(1),
++            top: mid - sc(11),
++            bottom: mid + sc(11),
++        },
++        mix(pal().bg, pal().text, 0.36),
++        0,
++    );
++    let cx = l.apps.1 - button_width()/2;
++    draw_more(dc,cx,mid,visible(),ease(hv(POCKET, hot == POCKET)));
++    let Some(ix)=drawer() else {return};
++    let cx=l.apps.0+folder_width()/2;
++    let r = icon_highlight(cx, mid, sc(16));
++    glow(dc, DRAWER, hot == DRAWER, r, pal().bg, pal().hover, sc(8));
++    TAPPS.with_borrow(|t| {
++        let size = icon_px().min(sc(28));
++        if !t[ix].icon.is_null() {
++            icon_contrast::draw(dc, cx - size / 2, mid - size / 2, t[ix].icon, size);
++        }
++    });
++}
++pub(super) unsafe fn prepare() {
++    if !dock_glass::selected() {
++        close();
++        return;
++    }
++    if on() {
++        return;
++    }
++    let hi = GetModuleHandleW(null());
++    let cl = wide("yolo_tray_palette");
++    RegisterClassW(&WNDCLASSW {
++        lpfnWndProc: Some(proc),
++        hInstance: hi,
++        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
++        lpszClassName: cl.as_ptr(),
++        ..zeroed()
++    });
++    let h = CreateWindowExW(
++        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
++        cl.as_ptr(),
++        cl.as_ptr(),
++        WS_POPUP,
++        0,
++        0,
++        0,
++        0,
++        null_mut(),
++        null_mut(),
++        hi,
++        null(),
++    );
++    if h.is_null() {
++        return;
++    }
++    STRIP.set(h);
++    // Per-pixel alpha supplies both the rim and the shadow, with no second DWM clip.
++    let corner = 1i32;
++    DwmSetWindowAttribute(h, 33, &corner as *const i32 as _, 4);
++}
++unsafe fn position() {
++    let sw=GetSystemMetrics(SM_CXSCREEN);
++    let l=layout_for(sw,true);
++    let width=(sw-l.apps.0+sc(12)+inset()).min(sw-sc(8));
++    let height=sc(44)+2*inset();
++    let bar=BAR.load(Relaxed) as HWND;
++    let mut r=RECT::default();
++    GetWindowRect(bar,&mut r);
++    let x=(r.right-shadow_pad()-width+inset()).clamp(sc(4),sw-width-sc(4));
++    let y=if at_top(){r.bottom+sc(4)}else{r.top-height-sc(4)};
++    let b=bounds();
++    if (b.left,b.top,b.right-b.left,b.bottom-b.top)!=(x,y,width,height) {
++        SetWindowPos(window(),HWND_TOPMOST,x,y,width,height,SWP_NOACTIVATE);
++    }
++}
++unsafe fn restore_if_owned(before:HWND) {
++    let current=GetForegroundWindow();
++    if (current==BAR.load(Relaxed) as HWND || current==window()) && !before.is_null() && IsWindowVisible(before)!=0 && IsIconic(before)==0 {
++        SetForegroundWindow(before);
++    }
++}
++pub(super) unsafe fn return_focus(before:HWND) {
++    restore_if_owned(before);
++    if visible() && GetForegroundWindow()==before {
++        RETURN_TO.set(before);
++        SetTimer(window(),8,60,None);
++    }
++}
++unsafe fn dismiss() {
++    if !visible(){return}
++    let w=window();
++    OVER.set(NONE);
++    hide_tip(w);
++    KillTimer(w,7);
++    KillTimer(w,8);
++    RETURN_TO.set(null_mut());
++    KillTimer(w,4);
++    ShowWindow(w, SW_HIDE);
++    if IsWindowVisible(TRAYFLY.get())!=0 { hide_tray_flyout(TRAYFLY.get()); }
++    InvalidateRect(BAR.load(Relaxed) as HWND,null(),0);
++}
++pub(super) unsafe fn toggle() {
++    if !on(){return}
++    if visible(){dismiss();return}
++    position();
++    OPEN_AT.set(now_ms());
++    ShowWindow(window(),SW_SHOWNOACTIVATE);
++    SetTimer(window(),7,24,None);
++    refresh();
++}
++pub(super) unsafe fn close() {
++    let w = STRIP.replace(null_mut());
++    if !w.is_null() {
++        DestroyWindow(w);
++    }
++    OVER.set(NONE);
++}
++pub(super) unsafe fn visibility(fs: bool) {
++    if fs {dismiss()}
++}
++pub(super) unsafe fn refresh() {
++    if visible() {
++        position();
++        InvalidateRect(window(), null(), 0);
++    }
++}
++pub(super) unsafe fn chevron_x() -> i32 {
++    let r=bounds();
++    r.left+layout_for(r.right-r.left, true).apps.0+sc(12)
++}
++unsafe fn paint_strip(hwnd: HWND) {
++    let mut ps: PAINTSTRUCT = zeroed();
++    let wdc = BeginPaint(hwnd, &mut ps);
++    let mut r: RECT = zeroed();
++    GetClientRect(hwnd, &mut r);
++    let (w, h) = (r.right, r.bottom);
++    if w <= 0 || h <= 0 {
++        EndPaint(hwnd, &ps);
++        return;
++    }
++    let dc = CreateCompatibleDC(wdc);
++    let (bitmap,bits) = paint::back_buffer(wdc,w,h,true);
++    if bits.is_null() || dc.is_null() {
++        if !bitmap.is_null(){DeleteObject(bitmap);}
++        if !dc.is_null(){DeleteDC(dc);}
++        EndPaint(hwnd,&ps);
++        return;
++    }
++    let old = SelectObject(dc, bitmap);
++    SetBkMode(dc, TRANSPARENT as i32);
++    let [txt, _, _, bold] = bar_fonts();
++    let of = SelectObject(dc, bold);
++    let col = pal();
++    fill(dc, r, col.bg, 0);
++    let bg=paint::background(bits,w,h);
++    let l = layout_for(w, true);
++    let hot = OVER.get();
++    let before = BUSY.replace(false);
++    let (top, bot) = (h / 2 - sc(12), h / 2 + sc(12));
++    SelectObject(dc, txt);
++    paint::status_row(dc, r, &l, hot, top, bot);
++    let cb = RECT {
++        left: l.clock.0,
++        top,
++        right: l.clock.1,
++        bottom: bot,
++    };
++    glow(dc, CLOCK, hot == CLOCK, cb, col.bg, col.hover, sc(7));
++    let (_, dt) = clock_texts();
++    SelectObject(dc, bold);
++    text(dc, &dt, cb, col.text, DT_CENTER);
++    paint::present(hwnd,wdc,dc,bits,&bg,r,222);
++    SelectObject(dc, of);
++    SelectObject(dc, old);
++    DeleteObject(bitmap);
++    DeleteDC(dc);
++    EndPaint(hwnd, &ps);
++    if BUSY.replace(before) {
++        SetTimer(hwnd, 4, 16, None);
++    } else {
++        KillTimer(hwnd, 4);
++    }
++}
++unsafe fn hit_at(x: i32) -> i32 {
++    let r=bounds();
++    let l = layout_for(r.right-r.left,true);
++    if x >= l.apps.0 && x < l.clock.1 {
++        status_hit(&l, x)
++    } else {
++        NONE
++    }
++}
++unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
++    let x = (lp & 0xffff) as i16 as i32;
++    match msg {
++        WM_ERASEBKGND => return 1,
++        WM_NCHITTEST => {
++            let r=bounds();
++            let y=(lp>>16) as i16 as i32;
++            return if dock_glass::inside(x-r.left,y-r.top,r.right-r.left,r.bottom-r.top,inset()) {HTCLIENT as isize} else {HTTRANSPARENT as isize};
++        }
++        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
++        WM_PAINT => paint_strip(w),
++        WM_TIMER if wp == 8 => {
++            KillTimer(w,8);
++            restore_if_owned(RETURN_TO.replace(null_mut()));
++        }
++        WM_TIMER if wp == 7 => {
++            let elapsed=now_ms().saturating_sub(OPEN_AT.get());
++            if elapsed < 120 {return 0}
++            let (x,y)=cursor();
++            let down=|k| GetAsyncKeyState(k as i32)<0;
++            let esc=down(VK_ESCAPE);
++            let child=IsWindowVisible(TRAYFLY.get())!=0 || fly::any_open() || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(),null()))!=0;
++            if esc || (!child && !contains(x,y) && (down(VK_LBUTTON)||down(VK_RBUTTON)||down(VK_MBUTTON))) {
++                dismiss();
++            }
++        }
++        WM_TIMER if wp == 4 => {
++            KillTimer(w, 4);
++            refresh();
++        }
++        WM_MOUSEMOVE => {
++            let mut tr = TRACKMOUSEEVENT {
++                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
++                dwFlags: TME_LEAVE,
++                hwndTrack: w,
++                dwHoverTime: 0,
++            };
++            TrackMouseEvent(&mut tr);
++            let h = hit_at(x);
++            if OVER.replace(h) != h {
++                hide_tip(w);
++                if h != NONE {
++                    SetTimer(w, 2, 390, None);
++                }
++                refresh();
++            }
++        }
++        WM_MOUSELEAVE => {
++            OVER.set(NONE);
++            hide_tip(w);
++            refresh();
++        }
++        WM_TIMER if wp == 2 => {
++            KillTimer(w, 2);
++            let h = OVER.get();
++            if h != NONE && !fly::any_open() {
++                let (cx, _) = cursor();
++                TIP_UP.set(true);
++                show_tip(if h == 0 { "开始".into() } else { tip_text(h) }, cx);
++                TIP_UP.set(false);
++            }
++        }
++        WM_MOUSEWHEEL => {
++            keys(&[if (wp >> 16) as i16 > 0 {
++                VK_VOLUME_UP
++            } else {
++                VK_VOLUME_DOWN
++            }]);
++        }
++        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN => {
++            hide_tip(w);
++            thumbs::hide_preview();
++            let h = hit_at(x);
++            if h != NONE {
++                press(h);
++                click(h, msg == WM_LBUTTONDOWN, msg == WM_MBUTTONDOWN);
++                if h!=TAPP && msg==WM_LBUTTONDOWN && !fly::any_open(){dismiss();}
++                if fly::is_open(fly::Kind::Menu) {
++                    let mut r = RECT::default();
++                    GetWindowRect(w, &mut r);
++                    fly::move_menu(r.left+x, r, at_top());
++                }
++                refresh();
++            } else if msg == WM_RBUTTONDOWN {
++                bar_settings();
++            }
++        }
++        _ => return DefWindowProcW(w, msg, wp, lp),
++    }
++    0
++}
++#[test]
++fn tray_capacity_reserves_space_for_controls() {
++    for w in [800, 1024, 1280, 1440, 1920, 2560, 3840] {
++        let n = slots(w, 276, 195, 24);
++        assert!(n == 0 || w / 2 >= 276 + 195 + 24 * n as i32);
++    }
++}
++
++#[test]
++fn palette_edges_have_partial_coverage_at_fractional_dpi() {
++    for scale in [1.0,1.25,1.5,1.75,2.0] {
++        let pad=(5.0*scale) as usize;
++        let w=(356.0*scale) as usize;
++        let h=(44.0*scale) as usize+2*pad;
++        let mut pixels=vec![0xdeadadad;w*h];
++        dock_glass::ends(&mut pixels,w,h,pad);
++        assert_eq!(pixels[0],0);
++        assert_eq!(pixels[(h/2)*w+w/2],0xdeadadad);
++        let mut soft=0;
++        for row in pixels.chunks_exact(w) {
++            assert!(row.iter().eq(row.iter().rev()));
++            soft+=row[..h/2].iter().filter(|&&p| (69..222).contains(&(p>>24))).count();
++        }
++        assert!(soft>h/3,"hard corner at {scale}");
++    }
++}
+diff --git a/plugins/topbar/src/music_menu.rs b/plugins/topbar/src/music_menu.rs
+new file mode 100644
+index 0000000..d064f65
+--- /dev/null
++++ b/plugins/topbar/src/music_menu.rs
+@@ -0,0 +1,54 @@
++//! The NetEase tray owner can activate its main window to show a menu.
++//! Keep routine transport controls with the bar; the native menu stays explicit.
++use super::*;
++use crate::island::personal::Source;
++pub(super) fn intercept(left: bool, key: &str) -> bool {
++    !left && Source::identify(key) == Source::Netease
++}
++pub(super) unsafe fn show(t: (HWND, u32, u32, u32)) {
++    let (x, y) = cursor();
++    let menu = CreatePopupMenu();
++    if menu.is_null() {
++        return;
++    }
++    for (id, s) in [(1, "上一首"), (2, "播放 / 暂停"), (3, "下一首")] {
++        AppendMenuW(menu, MF_STRING, id, wide(s).as_ptr());
++    }
++    AppendMenuW(menu, MF_SEPARATOR, 0, null());
++    AppendMenuW(menu, MF_STRING, 4, wide("网易云音乐原菜单…").as_ptr());
++    let upper = menubar::visible() && menubar::contains(x,y);
++    let owner = if upper {
++        menubar::window()
++    } else {
++        BAR.load(Relaxed) as HWND
++    };
++    let edge = if upper { menubar::above(0) } else { y };
++    let flags = TPM_RETURNCMD
++        | TPM_NONOTIFY
++        | TPM_RIGHTBUTTON
++        | TPM_CENTERALIGN
++        | TPM_BOTTOMALIGN;
++    let before = GetForegroundWindow();
++    let id = TrackPopupMenu(menu, flags, x, edge, 0, owner, null());
++    DestroyMenu(menu);
++    // A dismissed native menu may promote the Dock. Never undo an intentional
++    // switch to another app, or bring a minimized window back.
++    if upper && id != 4 { menubar::return_focus(before); }
++    if id == 0 || IsWindow(t.0) == 0 || !intercept(false, &exe_of(t.0)) {
++        return;
++    }
++    if id == 4 {
++        tray::native_tray_click(t, false);
++        return;
++    }
++    if (1..=3).contains(&id) {
++        quick::netease_command(id - 1);
++    }
++}
++#[test]
++fn only_secondary_click_on_netease() {
++    assert!(intercept(false, r"C:\Player\CloudMusic.exe"));
++    assert!(!intercept(true, "cloudmusic.exe"));
++    assert!(!intercept(false, "qqmusic.exe"));
++    assert!(!intercept(false, "othercloudmusic.exe"));
++}
+diff --git a/plugins/topbar/src/paint.rs b/plugins/topbar/src/paint.rs
+index 83f7722..8a80c56 100644
+--- a/plugins/topbar/src/paint.rs
++++ b/plugins/topbar/src/paint.rs
+@@ -261,7 +261,7 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+     if has_chevron {
+         glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
+         let turn = ease(hv(TF_KEY, IsWindowVisible(TRAYFLY.get()) != 0));
+-        chevron(dc, cx, l.apps.0 + sc(12), icon_sc(5), if left { 90.0 } else { 270.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
++        chevron(dc, cx, l.apps.0 + sc(12), icon_sc(5), if left { 90.0 } else { 270.0 } + 180.0 * turn, if menubar::on() {pal().text} else {mix(pal().text, pal().accent, turn)});
+     }
+     SelectObject(dc, f_txt);
+     let bar = bar_idx();
+@@ -470,6 +470,8 @@ pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg:
+     px.iter_mut().zip(bg).for_each(|(p, &b)| *p = composite_pixel(b, *p, alpha));
+     if hwnd == BAR.load(Relaxed) as HWND && dock() {
+         dock_glass::ends(px, cr.right as usize, cr.bottom as usize, shadow_pad() as usize);
++    } else if hwnd == menubar::window() && !hwnd.is_null() {
++        dock_glass::ends(px, cr.right as usize, cr.bottom as usize, menubar::inset() as usize);
+     }
+     let size = SIZE { cx: cr.right, cy: cr.bottom };
+     let from = POINT { x: 0, y: 0 };
+@@ -623,12 +625,56 @@ pub(super) unsafe fn paint(hwnd: HWND) {
+         SLIDE.with_borrow_mut(|v| v.retain(|(k, _)| keys.iter().any(|x| x.as_ref() == Some(k)))); // closed windows leave no entry
+     });
+ 
++    if menubar::on() {
++        menubar::draw_drawer(dc,&l,mid,hot);
++        break 'horiz;
++    }
++
+     // a hairline between the app buttons and the tray side
+     let divider = l.apps.0 - tray_gap()/2;
+     let thickness = if dock() { sc(1).max(1) } else { 1 };
+     let line = if dock() { mix(pal().bg, pal().text, 0.57) } else { pal().line };
+     fill(dc, RECT { left: divider, top: mid - sc(12), right: divider + thickness, bottom: mid + sc(12) }, line, 0);
+ 
++    status_row(dc,cr,&l,hot,top,bot);
++    // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
++    let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
++    glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
++    let (tm, dt) = clock_texts();
++    SelectObject(dc, f_bold);
++    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
++    SelectObject(dc, f_small);
++    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
++    }
++
++    if capsule || style().glass() {
++        liquid::present(hwnd, dc, bits, cr.right, h);
++    } else {
++        present(hwnd, wdc, dc, bits, &bg, cr, alpha);
++    }
++    SelectObject(dc, of);
++    SelectObject(dc, old);
++    DeleteObject(bmp);
++    DeleteDC(dc);
++    if BUSY.get() {
++        SetTimer(hwnd, 4, 16, None); // next animation frame
++    } else {
++        KillTimer(hwnd, 4);
++    }
++    // the charging bars move: a repaint per step, only while charging
++    let (pct, ac) = BAT.get();
++    if ac && (0..100).contains(&pct) {
++        SetTimer(hwnd, 9, CHARGE_STEP_MS as u32, None);
++    } else {
++        KillTimer(hwnd, 9);
++    }
++    EndPaint(hwnd, &ps);
++}
++
++pub(super) unsafe fn status_row(dc:HDC, cr:RECT, l:&Layout, hot:i32, top:i32, bot:i32) {
++    let [f_txt, _, f_glyph, f_bold]=bar_fonts();
++    let mid=(top+bot)/2;
++    let cell=|x:i32,w:i32| RECT{left:x,top,right:x+w,bottom:bot};
+     // tray apps
+     let has_chevron = tray::chevron_shown();
+     // Use the same hover geometry for all pinned icons, independent of their artwork.
+@@ -645,7 +691,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
+         let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
+         let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
+         let cc = cell(l.apps.0, sc(24));
+-        chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
++        chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, if menubar::on() {pal().text} else {mix(pal().text, pal().accent, turn)});
+     }
+     SelectObject(dc, f_txt);
+     let bar = bar_idx();
+@@ -712,36 +758,4 @@ pub(super) unsafe fn paint(hwnd: HWND) {
+         text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
+     }
+ 
+-    // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
+-    let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
+-    glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
+-    let (tm, dt) = clock_texts();
+-    SelectObject(dc, f_bold);
+-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+-    SelectObject(dc, f_small);
+-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+-    }
+-
+-    if capsule || style().glass() {
+-        liquid::present(hwnd, dc, bits, cr.right, h);
+-    } else {
+-        present(hwnd, wdc, dc, bits, &bg, cr, alpha);
+-    }
+-    SelectObject(dc, of);
+-    SelectObject(dc, old);
+-    DeleteObject(bmp);
+-    DeleteDC(dc);
+-    if BUSY.get() {
+-        SetTimer(hwnd, 4, 16, None); // next animation frame
+-    } else {
+-        KillTimer(hwnd, 4);
+-    }
+-    // the charging bars move: a repaint per step, only while charging
+-    let (pct, ac) = BAT.get();
+-    if ac && (0..100).contains(&pct) {
+-        SetTimer(hwnd, 9, CHARGE_STEP_MS as u32, None);
+-    } else {
+-        KillTimer(hwnd, 9);
+-    }
+-    EndPaint(hwnd, &ps);
+ }
+diff --git a/plugins/topbar/src/placement.rs b/plugins/topbar/src/placement.rs
+index 2d6c137..3a30f76 100644
+--- a/plugins/topbar/src/placement.rs
++++ b/plugins/topbar/src/placement.rs
+@@ -13,6 +13,7 @@ thread_local! {
+ 
+ /// Reserves a strip on the bar's screen edge so maximized windows stay clear of it.
+ pub(super) unsafe fn place(hwnd: HWND) {
++    menubar::prepare();
+     dock_glass::measure();
+     layer(hwnd, dock() || bar_alpha() < 255);
+     let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+diff --git a/plugins/topbar/src/popups.rs b/plugins/topbar/src/popups.rs
+index b126983..c044b33 100644
+--- a/plugins/topbar/src/popups.rs
++++ b/plugins/topbar/src/popups.rs
+@@ -64,6 +64,7 @@ pub(super) fn fly_size() -> (usize, i32, i32) {
+ /// Screen position of the tray overflow for its current size.
+ pub(super) unsafe fn fly_pos(fw: i32, fh: i32) -> (i32, i32) {
+     let scr = GetSystemMetrics(SM_CXSCREEN);
++    if menubar::on(){return ((menubar::chevron_x()-fw/2).min(scr-fw-sc(8)).max(sc(8)),menubar::above(fh))}
+     let (bx, bw) = bar_x_w();
+     let cx = bx + layout(if vert() { axis_len() } else { bw }).apps.0 + sc(12); // above the chevron
+     if vert() {
+@@ -75,6 +76,7 @@ pub(super) unsafe fn fly_pos(fw: i32, fh: i32) -> (i32, i32) {
+ 
+ /// After an icon moves between the bar and the overflow: redraw both, and resize the open flyout.
+ pub(super) unsafe fn fly_refresh() {
++    menubar::refresh();
+     let bar = BAR.load(Relaxed) as HWND;
+     InvalidateRect(bar, null(), 0);
+     let w = TRAYFLY.get();
+@@ -153,7 +155,7 @@ where
+ pub(super) unsafe fn choose_shown() {
+     let shown = SHOWN.with_borrow(|s| s.clone()).unwrap_or_default();
+     let all: Vec<(String, String)> = TAPPS.with_borrow(|t| {
+-        dedup_tray_entries(t.iter().filter(|x| !x.hidden).map(|x| (x.key.clone(), x.tip.lines().next().unwrap_or("").trim().to_string())))
++        dedup_tray_entries(t.iter().filter(|x| !x.hidden && !(menubar::on() && x.key=="deskfold.exe")).map(|x| (x.key.clone(), x.tip.lines().next().unwrap_or("").trim().to_string())))
+     });
+     let items = all.iter().map(|(key, tip)| fly::MItem::new(if tip.is_empty() { key.clone() } else { tip.clone() }).on(shown.contains(key))).collect();
+     let head = (
+@@ -163,7 +165,7 @@ pub(super) unsafe fn choose_shown() {
+         t!("Нажмите, чтобы показать или убрать", "Click to show or hide", ja: "クリックで表示 / 非表示", pt: "Clique para mostrar ou ocultar", zh: "点击显示或隐藏", es: "Haz clic para mostrar u ocultar", de: "Klicken zum Ein- oder Ausblenden", fr: "Cliquez pour afficher ou masquer", tr: "Göstermek veya gizlemek için tıkla", tw: "按一下以顯示或隱藏").to_string(),
+     );
+     let bar = BAR.load(Relaxed) as HWND;
+-    fly::menu(tip_cx(&bar_layout(bar), TAPP), Some(head), items, move |i| {
++    fly::menu(if menubar::on(){menubar::chevron_x()}else{tip_cx(&bar_layout(bar), TAPP)}, Some(head), items, move |i| {
+         if let Some((key, _)) = all.get(i) {
+             toggle_shown(key);
+             unsafe { fly_refresh() };
+@@ -374,6 +376,8 @@ pub(super) unsafe fn tip_text(h: i32) -> String {
+         POW_S => t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", zh: "关机", es: "Apagar", de: "Herunterfahren", fr: "Arrêter", tr: "Bilgisayarı kapat", tw: "關機").into(),
+         KEYB => t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘", es: "Teclado táctil", de: "Touchtastatur", fr: "Clavier tactile", tr: "Dokunmatik klavye", tw: "觸控式鍵盤", ko: "터치 키보드").into(),
+         0 => "Start".into(),
++        DRAWER => "桌面抽屉".into(),
++        POCKET => "系统托盘".into(),
+         TAPP => "Hidden icons".into(),
+         GEAR => t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置", es: "Configuración de la barra", de: "Leisteneinstellungen", fr: "Paramètres de la barre", tr: "Çubuk ayarları", tw: "工作列設定", ko: "작업 표시줄 설정").into(),
+         SHOWDESK => t!("Показать рабочий стол", "Show desktop", ja: "デスクトップを表示", pt: "Mostrar a área de trabalho", zh: "显示桌面", es: "Mostrar escritorio", de: "Desktop anzeigen", fr: "Afficher le bureau", tr: "Masaüstünü göster", tw: "顯示桌面").into(),
+@@ -465,6 +469,11 @@ pub(super) unsafe fn show_tip(s: String, cx: i32) -> bool {
+         InvalidateRect(tw, null(), 1);
+         return true;
+     }
++    if menubar::on() && menubar::showing_tip() {
++        SetWindowPos(tw, HWND_TOPMOST,(cx-w/2).clamp(sc(4),(GetSystemMetrics(SM_CXSCREEN)-w-sc(4)).max(sc(4))),menubar::above(h),w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
++        InvalidateRect(tw,null(),1);
++        return true;
++    }
+     // The dock is down (over an app that fills the screen, or a film): a readout over where its symbol would be hangs
+     // in mid-air. It keeps to what is on screen then: the notch, or the screen's edge.
+     let bar = BAR.load(Relaxed) as HWND;
+diff --git a/plugins/topbar/src/quick.rs b/plugins/topbar/src/quick.rs
+index ddccf03f16ef0b9fa11470d3c8c83a41c2f1f213..2dedef7f0b984552c3d2b63fe567345b7a5ca82d 100644
+GIT binary patch
+delta 813
+zcmZWnO>fgc5LFQ>QY283XoaE*CKW2Su#zTx9JUQrC;|$kjg*uetxY^}SG9L7?}oG_
+zB{vRS_r{5zz`ehK6I?j)EBX(Z#3e+<r}50rdvD&%*^h<qzZbrph2vbQRDu>yLo{Fx
+zg@z>JCzt}hM+u@wIfO7$9Uei9f#9G~YoR1`Fj6wqU=(oZq-vlsEoNxc5}-aZDuHe!
+zP#TE&2}orCj}xU4xP)fCwL@4NQ?Oz#>31C6PcU_%Cqbe?uF>zRIOZ~Nx^cijJgm4d
+zwEN8mHhsH#t*QEH7dLIv{M?Qv;<Fj5#3gx%spA%@)hGSZ8O0-ri!aeMGx3^=>d0~D
+zpF~2N5e#$i@3TL*Yx()av{dW~k~GpITX>VVcWO5lz<RYp0jgEVL@~CP4dA-7?o)Tu
+zo;UN0nM`}Hb!NXDG;DBp+5RfrygEU)Uzb<M2fK{5iGcj9$)HYpc_?Ja*zg5qvr5~8
+zhSDZ0BK@`Ney!2i*{|1Yd(TfdXQY2enfNn+D$GGR-IN<-Y#;)3*7non5c~RBI-c(F
+z6``+@IoeMQ8R>yG0b>+1Ci_uD#{JJhw^A4sh4!--u)aQXgD9jCy%T5sf)tO@S3PIo
+zx|dB`q_xu$Z29%A#}m~T7eLx$Zn}p+mjFZ9fa+5yS3IapgR%$yG<XE3_I!6`d)^&q
+naLFH!tl%2@T6{onMzFO7<tG<o*^f&r_S4dBo4mV!<$CT9R-^#*
+
+delta 9
+QcmX?kn{oGf#tpmE0UB2Y0{{R3
+
+diff --git a/plugins/topbar/src/tray.rs b/plugins/topbar/src/tray.rs
+index 80373ec..261ec2a 100644
+--- a/plugins/topbar/src/tray.rs
++++ b/plugins/topbar/src/tray.rs
+@@ -20,7 +20,7 @@ fn notify_rect(span: (i32, i32), client: RECT, vertical: bool) -> RECT {
+ /// child) found a hidden 0×0 window in the screen's corner and opened the menu at the top left (Logitech G Hub, #804). The
+ /// host stays hidden but takes the bar's rectangle, and a TrayNotifyWnd child the tray's. Once a second, with the re-raise.
+ pub(crate) unsafe fn sync_host() {
+-    let (host, bar) = (HOST.get(), BAR.load(Relaxed) as HWND);
++    let (host, bar) = (HOST.get(), if menubar::visible(){menubar::window()}else{BAR.load(Relaxed) as HWND});
+     let (mut r, mut c) = (RECT::default(), RECT::default());
+     if GetWindowRect(bar, &mut r) == 0 || GetClientRect(bar, &mut c) == 0 {
+         SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+@@ -36,7 +36,7 @@ pub(crate) unsafe fn sync_host() {
+             return;
+         }
+     }
+-    let l = layout(if vert() { c.bottom } else { c.right });
++    let l = layout_for(if vert() { c.bottom } else { c.right },menubar::visible());
+     let n = notify_rect((l.apps.0, l.clock.1), c, vert());
+     SetWindowPos(NOTIFY.get(), null_mut(), n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE);
+ }
+@@ -312,11 +312,12 @@ unsafe fn screen_bounds(window: HWND, rect: RECT) -> Option<RECT> {
+ 
+ unsafe fn drawn_icon_bounds(index: usize) -> Option<RECT> {
+     let slot = bar_idx().iter().position(|&i| i == index);
+-    let bar = BAR.load(Relaxed) as HWND;
++    let drawer = menubar::on() && menubar::drawer()==Some(index);
++    let bar = if menubar::visible() && !drawer {menubar::window()} else {BAR.load(Relaxed) as HWND};
+     let main = client_bounds(bar).and_then(|client| {
+         let axis = if vert() { client.bottom } else { client.right };
+-        let tray_start = layout(axis).apps.0;
+-        let along = tray_start + sc(24) * slot.map_or(0, |i| i as i32 + 1);
++        let tray_start = layout_for(axis,menubar::visible() && !drawer).apps.0;
++        let along = if drawer {tray_start+(menubar::folder_width()-sc(24))/2} else if menubar::on() && !menubar::visible(){tray_start+menubar::folder_width()+(menubar::button_width()-sc(24))/2} else {tray_start + sc(24) * slot.map_or(0, |i| tray_slot(i,chevron_shown()) as i32)};
+         screen_bounds(bar, main_icon_bounds(client, along))
+     });
+     let fly = TRAYFLY.get();
+@@ -326,7 +327,7 @@ unsafe fn drawn_icon_bounds(index: usize) -> Option<RECT> {
+             .and_then(|i| screen_bounds(fly, overflow_icon_bounds(i, icons.len().min(6))))
+     } else { None };
+ 
+-    let primary = if slot.is_some() { main } else { overflow };
++    let primary = if slot.is_some() || drawer { main } else { overflow };
+     let mut secondary = second::tray_icon_rects(index).into_iter()
+         .filter_map(|(window, rect)| screen_bounds(window, rect));
+     let first = primary.or_else(|| secondary.next());
+@@ -392,7 +393,7 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
+             second::invalidate(); // the icons kept on the other monitors' bars
+             if changed {
+                 let bar = BAR.load(Relaxed) as HWND;
+-                if !bar.is_null() { super::repaint_if_changed(bar, false); }
++                if !bar.is_null() { menubar::refresh(); super::repaint_if_changed(bar, false); }
+             }
+             return 1;
+         }
+@@ -424,6 +425,13 @@ thread_local! {
+ 
+ /// Posts the same messages explorer would for a click on the icon; the app shows its own window or menu.
+ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
++    if !left && crate::music_menu::intercept(false,&exe_of(t.0)) {
++        crate::music_menu::show(t);
++        return;
++    }
++    native_tray_click(t,left);
++}
++pub(super) unsafe fn native_tray_click(t: (HWND, u32, u32, u32), left: bool) {
+     let (hwnd, uid, cb, ver) = t;
+     if cb == 0 {
+         return;
+@@ -476,6 +484,10 @@ pub(crate) fn bar_idx() -> Vec<usize> {
+         if !all {
+             slots.sort_by_key(|&i| pins.iter().position(|key| *key == t[i].key));
+         }
++        if menubar::on() {
++            slots.retain(|&i| t[i].key!="deskfold.exe");
++            slots.truncate(menubar::capacity());
++        }
+         slots
+     })
+ }
+@@ -516,7 +528,7 @@ pub(crate) fn tray_slot(k: usize, chevron: bool) -> usize {
+ /// Indices into TAPPS of the icons only the flyout shows (everything not kept on the bar).
+ pub(crate) fn over_idx() -> Vec<usize> {
+     let bar = bar_idx();
+-    TAPPS.with_borrow(|t| (0..t.len()).filter(|i| !t[*i].hidden && !bar.contains(i)).collect())
++    TAPPS.with_borrow(|t| (0..t.len()).filter(|i| !t[*i].hidden && !(menubar::on() && t[*i].key=="deskfold.exe") && !bar.contains(i)).collect())
+ }
+ 
+ /// Adds `key` to the shown list, or removes it when it is already there.
+@@ -725,10 +737,18 @@ mod tests {
+             SHOWN.set(Some(vec!["fixture".into()]));
+             let client = client_bounds(bar).unwrap();
+             let axis = if vert() { client.bottom } else { client.right };
+-            let pinned = main_icon_bounds(client, layout(axis).apps.0 + sc(24));
++            // Only one icon: no overflow, so its first slot starts at the edge.
++            assert!(!chevron_shown());
++            let pinned = main_icon_bounds(client, layout(axis).apps.0);
+             let expected = screen_bounds(bar, pinned).unwrap();
+             assert_eq!(query(1), Some((expected.left, expected.top)));
+             assert_eq!(query(2), Some((pinned.right - pinned.left, pinned.bottom - pinned.top)));
++            TAPPS.with_borrow_mut(|t| t.push(TIcon { hwnd: bar, uid: 8, guid: [0; 16], icon: null_mut(), cb: 0, ver: 0,
++                hidden: false, tip: String::new(), key: "overflow".into() }));
++            assert!(chevron_shown());
++            let shifted = screen_bounds(bar, main_icon_bounds(client, layout(axis).apps.0 + sc(24))).unwrap();
++            assert_eq!(query(1), Some((shifted.left, shifted.top)));
++            TAPPS.with_borrow_mut(|t| { t.pop(); });
+             SHOWN.set(None);
+             let expected = screen_bounds(overflow, overflow_icon_bounds(0, 1)).unwrap();
+             assert_eq!(query(1), Some((expected.left, expected.top)));

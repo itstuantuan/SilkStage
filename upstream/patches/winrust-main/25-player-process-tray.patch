@@ -1,0 +1,102 @@
+diff --git a/plugins/topbar/src/tray.rs b/plugins/topbar/src/tray.rs
+index 36eb004..0ceef17 100644
+--- a/plugins/topbar/src/tray.rs
++++ b/plugins/topbar/src/tray.rs
+@@ -56,6 +56,89 @@ pub(crate) unsafe fn announce() {
+     PostMessageW(HWND_BROADCAST, RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), 0, 0);
+ }
+ 
++// Some desktop players keep running without registering a Shell_NotifyIcon. The real
++// taskbar can therefore not expose them, even though they are active in the background.
++// Keep a small process-backed entry for the players the personal media capsule supports.
++const PLAYER_CLOUDMUSIC: u32 = 0xF001;
++const PLAYER_SODAMUSIC: u32 = 0xF002;
++
++pub(crate) fn player_key(uid: u32) -> Option<&'static str> {
++    match uid {
++        PLAYER_CLOUDMUSIC => Some("cloudmusic.exe"),
++        PLAYER_SODAMUSIC => Some("sodamusic.exe"),
++        _ => None,
++    }
++}
++
++fn player_uid(key: &str) -> Option<u32> {
++    match key {
++        "cloudmusic.exe" => Some(PLAYER_CLOUDMUSIC),
++        "sodamusic.exe" => Some(PLAYER_SODAMUSIC),
++        _ => None,
++    }
++}
++
++/// Returns the executable path of a supported player when it is running.
++pub(crate) unsafe fn player_path(key: &str) -> Option<String> {
++    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++    if snap == INVALID_HANDLE_VALUE { return None; }
++    let mut e: PROCESSENTRY32W = zeroed();
++    e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
++    let mut found = None;
++    if Process32FirstW(snap, &mut e) != 0 {
++        loop {
++            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
++            let name = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
++            if name == key {
++                let p = OpenProcess(0x1000, 0, e.th32ProcessID);
++                if !p.is_null() {
++                    let (mut b, mut n) = ([0u16; 520], 520u32);
++                    if QueryFullProcessImageNameW(p, 0, b.as_mut_ptr(), &mut n) != 0 {
++                        found = Some(String::from_utf16_lossy(&b[..n as usize]));
++                    }
++                    CloseHandle(p);
++                }
++                break;
++            }
++            if Process32NextW(snap, &mut e) == 0 { break; }
++        }
++    }
++    CloseHandle(snap);
++    found
++}
++
++unsafe fn player_icon(path: &str) -> HICON {
++    let mut icon = null_mut();
++    let size = icon_sc(16).clamp(16, 96);
++    if PrivateExtractIconsW(wide(path).as_ptr(), 0, size, size, &mut icon, null_mut(), 1, 0) == 1 && !icon.is_null() { icon } else { null_mut() }
++}
++
++/// Adds process-backed entries for players that do not expose a native tray icon.
++/// Returns true when the bar needs a repaint.
++pub(crate) unsafe fn ensure_personal_players() -> bool {
++    let mut changed = false;
++    for key in ["cloudmusic.exe", "sodamusic.exe"] {
++        let running = player_path(key);
++        TAPPS.with_borrow_mut(|t| {
++            if t.iter().any(|x| x.key == key) { return; }
++            let Some(path) = running.as_deref() else { return };
++            let icon = player_icon(path);
++            let Some(uid) = player_uid(key) else { if !icon.is_null() { DestroyIcon(icon); } return };
++            if icon.is_null() { return; }
++            let tip = if key == "cloudmusic.exe" { "网易云音乐" } else { "汽水音乐" };
++            t.push(TIcon { hwnd: null_mut(), uid, guid: [0; 16], icon, cb: 0, ver: 0, hidden: false, tip: tip.into(), key: key.into() });
++            changed = true;
++        });
++    }
++    changed
++}
++
++unsafe fn activate_personal_player(uid: u32) {
++    let Some(key) = player_key(uid) else { return };
++    let Some(path) = player_path(key) else { return };
++    let _ = Command::new(path).creation_flags(NO_WINDOW).spawn();
++}
++
+ pub(crate) fn hide_onedrive() -> bool {
+     // topbar.cfg sits next to the exe (the launcher writes it); no file or no line = OneDrive hidden
+     std::env::current_exe().ok().and_then(|e| std::fs::read_to_string(e.with_file_name("topbar.cfg")).ok()).is_none_or(|c| !c.contains("hide_onedrive=0"))
+@@ -267,6 +350,7 @@ thread_local! {
+ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
+     let (hwnd, uid, cb, ver) = t;
+     if cb == 0 {
++        if left && hwnd.is_null() && player_key(uid).is_some() { activate_personal_player(uid); }
+         return;
+     }
+     let mut pid = 0u32;

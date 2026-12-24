@@ -1,0 +1,77 @@
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index 42b393e..712280d 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -4434,6 +4434,11 @@ fn pill_text(q: &str) -> String {
+     format!("{}|", q.chars().skip(skip).collect::<String>())
+ }
+ 
++/// Use Windows quick settings and Settings pages for hardware controls.
++unsafe fn native_system_panel(kind: &str, left: bool) {
++    if left { keys(&[VK_LWIN, 0x41]); } else { let _ = i18n::launch::program(kind); }
++}
++
+ unsafe fn click(h: i32, left: bool, mid: bool) {
+     match h {
+         // the wide pill is a search field itself: typing goes into it, the results open over it (#228)
+@@ -4477,9 +4482,9 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+         // left: the language picker; right: straight to the next one (Win+Space is explorer's, gone under rs-shell)
+         LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
+         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
+-        WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
+-        VOL_I if dock() && !left => fly::toggle_click(fly::Kind::Wifi),
+-        VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
++        WIFI_I => native_system_panel("ms-settings:network-wifi", left),
++        VOL_I => native_system_panel("ms-settings:sound", left),
++        BAT_I => native_system_panel("ms-settings:powersleep", left),
+         CLOCK if left => fly::toggle_click(fly::Kind::Cal),
+         CLOCK => {
+             // right click: like Windows 11, a menu with the date and time and notification settings (#126)
+diff --git a/plugins/topbar/src/tray.rs b/plugins/topbar/src/tray.rs
+index 0ceef17..d301d1a 100644
+--- a/plugins/topbar/src/tray.rs
++++ b/plugins/topbar/src/tray.rs
+@@ -70,6 +70,21 @@ pub(crate) fn player_key(uid: u32) -> Option<&'static str> {
+     }
+ }
+ 
++/// Keep one tray entry per supported player. A process-backed fallback is
++/// removed as soon as the player registers its real Shell_NotifyIcon entry.
++unsafe fn dedup_personal_player(t: &mut Vec<TIcon>, key: &str) {
++    let has_native = t.iter().any(|x| x.key.eq_ignore_ascii_case(key) && !x.hwnd.is_null());
++    let mut kept_native = false;
++    t.retain(|x| {
++        if !x.key.eq_ignore_ascii_case(key) { return true; }
++        if x.hwnd.is_null() {
++            if has_native { DestroyIcon(x.icon); return false; }
++            return true;
++        }
++        if kept_native { DestroyIcon(x.icon); false } else { kept_native = true; true }
++    });
++}
++
+ fn player_uid(key: &str) -> Option<u32> {
+     match key {
+         "cloudmusic.exe" => Some(PLAYER_CLOUDMUSIC),
+@@ -120,7 +135,8 @@ pub(crate) unsafe fn ensure_personal_players() -> bool {
+     for key in ["cloudmusic.exe", "sodamusic.exe"] {
+         let running = player_path(key);
+         TAPPS.with_borrow_mut(|t| {
+-            if t.iter().any(|x| x.key == key) { return; }
++            dedup_personal_player(t, key);
++            if t.iter().any(|x| x.key.eq_ignore_ascii_case(key)) { return; }
+             let Some(path) = running.as_deref() else { return };
+             let icon = player_icon(path);
+             let Some(uid) = player_uid(key) else { if !icon.is_null() { DestroyIcon(icon); } return };
+@@ -209,6 +225,11 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
+             _ => {}
+         }
+     });
++    let exe = exe_of(h);
++    let key = exe.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
++    if matches!(key.as_str(), "cloudmusic.exe" | "sodamusic.exe") {
++        TAPPS.with_borrow_mut(|t| dedup_personal_player(t, &key));
++    }
+ }
+ 
+ /// WM_COPYDATA (dwData 3) from Shell_NotifyIconGetRect: u32 magic, u32 op, size, pad, hWnd@16 uID@20 guid@24.

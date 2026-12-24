@@ -1,0 +1,123 @@
+diff --git a/stage_mgr_go/internal/parking/music_test.go b/stage_mgr_go/internal/parking/music_test.go
+new file mode 100644
+index 0000000..7361754
+--- /dev/null
++++ b/stage_mgr_go/internal/parking/music_test.go
+@@ -0,0 +1,26 @@
++//go:build windows
++
++package parking
++
++import (
++	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
++	"testing"
++)
++
++func TestMusicParkingOnly(t *testing.T) {
++	for _, exe := range []string{"QQMusic.exe", `C:\Apps\Tencent\qqmusic.EXE`} {
++		if got := musicParkFlags(exe); got != moveFlags|winapi.SwpNoSendChanging {
++			t.Errorf("music flags %x", got)
++		}
++	}
++	for _, exe := range []string{"", "QQ.exe", "QQMusicHelper.exe", "OtherQQMusic.exe"} {
++		if musicParkFlags(exe) != moveFlags {
++			t.Errorf("affected %q", exe)
++		}
++	}
++	for _, class := range []string{"TXGuiFoundation", "#32770", "Chrome_WidgetWin_1"} {
++		if landingFlags(class)&winapi.SwpNoSendChanging != 0 {
++			t.Errorf("changed restore behavior for %q", class)
++		}
++	}
++}
+diff --git a/stage_mgr_go/internal/parking/parking.go b/stage_mgr_go/internal/parking/parking.go
+index cb0fc7d..b358ec4 100644
+--- a/stage_mgr_go/internal/parking/parking.go
++++ b/stage_mgr_go/internal/parking/parking.go
+@@ -17,6 +17,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"slices"
++	"strings"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -57,10 +58,11 @@ const (
+ )
+ 
+ type parked struct {
+-	Home  winapi.Rect  // the window rectangle it had on the desktop
+-	Spot  winapi.Point // where it waits
+-	Owner winapi.HWND  // the window it went with, for a dialog
+-	At    time.Time
++	Home        winapi.Rect  // the window rectangle it had on the desktop
++	Spot        winapi.Point // where it waits
++	Owner       winapi.HWND  // the window it went with, for a dialog
++	At          time.Time
++	retriedEdge bool // at most one correction per parking cycle
+ }
+ 
+ // Service parks and unparks windows. Use it from one goroutine.
+@@ -496,9 +498,18 @@ func (s *Service) CollectEscaped() []winapi.HWND {
+ 			continue
+ 		}
+ 		if winapi.MostlyOffscreen(r) {
+-			// Some apps, QQ Music among them, will not leave the desktop and
+-			// stop at its edge. The window is as parked as it gets: where it
+-			// stopped is its spot, and its home stays.
++			// An app may adjust its bounds again after the initial move.
++			// Retry only while it is still parked and partly visible.
++			if !p.retriedEdge && winapi.OnAnyMonitor(r) && winapi.IsWindowVisible(h) &&
++				h != winapi.Foreground() && parkFlags(h)&winapi.SwpNoSendChanging != 0 {
++				p.retriedEdge = true
++				if move(h, p.Spot) {
++					p.At = time.Now()
++					s.parked[h] = p
++					continue
++				}
++			}
++			// Keep the observed spot for recovery. Never chase an app forever.
+ 			s.logf("parked %x %q moved itself from %v to %v", h, winapi.Title(h), p.Spot, r)
+ 			p.Spot = winapi.Point{X: r.Left, Y: r.Top}
+ 			s.parked[h] = p
+@@ -710,9 +721,27 @@ func spotFor(home winapi.Rect) winapi.Point {
+ 	return candidates[0]
+ }
+ 
++// QQ Music clamps WM_WINDOWPOSCHANGING to leave 100 pixels visible.
++// Skip that message only for its off-screen moves. Returning to the stage
++// must still let the app negotiate its normal bounds.
++func parkFlags(h winapi.HWND) uint32 {
++	if winapi.ClassName(h) != "TXGuiFoundation" {
++		return moveFlags
++	}
++	pid, _ := winapi.ProcessID(h)
++	return musicParkFlags(winapi.ProcessPath(pid))
++}
++
++func musicParkFlags(exe string) uint32 {
++	if strings.EqualFold(filepath.Base(exe), "QQMusic.exe") {
++		return moveFlags | winapi.SwpNoSendChanging
++	}
++	return moveFlags
++}
++
+ // move takes a window to p, keeping its place in the z-order.
+ func move(h winapi.HWND, p winapi.Point) bool {
+-	return winapi.SetWindowPos(h, 0, p.X, p.Y, 0, 0, moveFlags)
++	return winapi.SetWindowPos(h, 0, p.X, p.Y, 0, 0, parkFlags(h))
+ }
+ 
+ // Classic dialogs rely on background erase, often painting just their child
+diff --git a/stage_mgr_go/internal/winapi/window.go b/stage_mgr_go/internal/winapi/window.go
+index a596864..70ceac0 100644
+--- a/stage_mgr_go/internal/winapi/window.go
++++ b/stage_mgr_go/internal/winapi/window.go
+@@ -63,6 +63,7 @@ const (
+ 	SwpAsyncWindowPos = 0x4000
+ 	SwpFrameChanged   = 0x0020
+ 	SwpNoCopyBits     = 0x0100
++	SwpNoSendChanging = 0x0400
+ 
+ 	HwndTop       HWND = 0
+ 	HwndTopmost   HWND = ^HWND(0)     // -1

@@ -1,0 +1,195 @@
+diff --git a/plugins/topbar/src/island.rs b/plugins/topbar/src/island.rs
+index bf4d736..1621d21 100644
+--- a/plugins/topbar/src/island.rs
++++ b/plugins/topbar/src/island.rs
+@@ -18,7 +18,7 @@ const CLASS: &str = "topbar_island";
+ const TIMER: usize = 1;
+ const FRAME_MS: u32 = 16;
+ const IDLE_MS: u32 = 1000; // the clock when nothing moves
+-const POLL_MS: u64 = 1500; // the media is read at least this often, whatever moves (the events below are faster)
++const POLL_MS: u64 = 4500; // the media is read at least this often, whatever moves (the events below are faster)
+ const WM_MEDIA: u32 = WM_APP + 41; // a media event came in: show it now
+ 
+ // sizes in logical px (width, height)
+@@ -64,7 +64,7 @@ thread_local! {
+         peek_until: 0, hot: -1, track: String::new(), phase: 0.0, shown: false, last_frame: 0, last_poll: 0,
+     }) };
+ }
+-static POLLING: AtomicBool = AtomicBool::new(false);
++
+ static HWND_ISL: AtomicIsize = AtomicIsize::new(0); // for the media events' threads
+ 
+ fn on() -> bool {
+@@ -226,79 +226,90 @@ pub(crate) unsafe fn update() {
+         });
+     }
+     poll_media();
+-    watch_media();
++
+     let h = ST.with_borrow(|s| s.hwnd);
+     next_frame(h); // step() fades it in or out and slows the timer when it rests
+ }
+ 
+-/// Reads the media session on a worker thread (WinRT calls wait); one at a time.
+-fn poll_media() {
+-    if POLLING.swap(true, Relaxed) {
+-        return;
+-    }
+-    std::thread::spawn(|| {
+-        crate::quick::read_media();
+-        POLLING.store(false, Relaxed);
++/// A one-slot mailbox coalesces WinRT notifications. Never call the player
++/// from its own event callbacks (some players notify again on a read).
++pub(crate) fn poll_media() {
++    use std::sync::{OnceLock, mpsc::{sync_channel, SyncSender}};
++    static WAKE: OnceLock<SyncSender<()>> = OnceLock::new();
++    let tx = WAKE.get_or_init(|| {
++        let (tx, rx) = sync_channel(1);
++        std::thread::spawn(move || media_worker(rx));
++        tx
+     });
++    let _ = tx.try_send(());
+ }
+ 
+-/// Windows' media events: a new track, play / pause, or another player taking over are read and shown at once
+-/// (the poll alone showed them up to a second and a half late). The handlers run on WinRT's threads.
+-fn watch_media() {
+-    static WATCHING: AtomicBool = AtomicBool::new(false);
+-    if WATCHING.swap(true, Relaxed) {
+-        return;
++fn media_worker(rx: std::sync::mpsc::Receiver<()>) {
++    use windows::Foundation::TypedEventHandler;
++    use windows::Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager};
++    use std::time::Duration;
++    unsafe {
++        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+     }
+-    std::thread::spawn(|| {
+-        use windows::Foundation::TypedEventHandler;
+-        use windows::Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager};
+-        unsafe {
+-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+-        }
+-        let Ok(mgr) = Manager::RequestAsync().and_then(|a| a.join()) else {
+-            WATCHING.store(false, Relaxed);
+-            return; // the poll still works
+-        };
+-        fn refresh() {
+-            crate::quick::read_media();
+-            let h = HWND_ISL.load(Relaxed) as HWND;
+-            if !h.is_null() {
+-                unsafe { PostMessageW(h, WM_MEDIA, 0, 0) };
++    let mut manager: Option<Manager> = None;
++    let mut hooked: Option<(Session, i64, i64)> = None;
++    let mut manager_token = None;
++    let mut backoff = 0;
++    while rx.recv().is_ok() {
++        // A quiet player wakes instantly. Bound sustained feedback even
++        // when every read produces a fresh PlaybackInfoChanged event.
++        let _ = rx.try_recv();
++        if manager.is_none() {
++            manager = Manager::RequestAsync().and_then(|a| a.join()).ok();
++            if let Some(m) = &manager {
++                manager_token = m.CurrentSessionChanged(&TypedEventHandler::new(|_, _| {
++                    poll_media();
++                    Ok(())
++                })).ok();
+             }
+         }
+-        // the session whose events we hear, with its two tokens; swapped when another player becomes current
+-        static CUR: std::sync::Mutex<Option<(Session, i64, i64)>> = std::sync::Mutex::new(None);
+-        fn hook(m: &Manager) {
+-            let mut cur = CUR.lock().unwrap();
+-            if let Some((old, a, b)) = cur.take() {
++        let Some(m) = &manager else { backoff = 1000; continue };
++        let next = crate::quick::preferred_session(m);
++        if next.as_ref() != hooked.as_ref().map(|x| &x.0) {
++            if let Some((old, a, b)) = hooked.take() {
+                 let _ = old.RemoveMediaPropertiesChanged(a);
+                 let _ = old.RemovePlaybackInfoChanged(b);
+             }
+-            if let Some(s) = crate::quick::preferred_session(m) {
++            if let Some(s) = next.clone() {
+                 let a = s.MediaPropertiesChanged(&TypedEventHandler::new(|_, _| {
+-                    refresh();
+-                    Ok(())
++                    poll_media(); Ok(())
+                 }));
+                 let b = s.PlaybackInfoChanged(&TypedEventHandler::new(|_, _| {
+-                    refresh();
+-                    Ok(())
++                    poll_media(); Ok(())
+                 }));
+-                *cur = Some((s, a.unwrap_or(0), b.unwrap_or(0)));
++                hooked = Some((s, a.unwrap_or(0), b.unwrap_or(0)));
+             }
+         }
+-        hook(&mgr);
+-        let _ = mgr.CurrentSessionChanged(&TypedEventHandler::new(|m: windows::core::Ref<Manager>, _| {
+-            if let Some(m) = m.as_ref() {
+-                hook(m);
+-            }
+-            refresh();
+-            Ok(())
+-        }));
+-        loop {
+-            std::thread::park(); // keeps the manager, and with it the subscription, alive
+-            let _ = &mgr;
++        let old = media();
++        let absent = next.is_none();
++        crate::quick::read_selected(next);
++        let new = media();
++        let changed = match (&old, &new) {
++            (Some(a), Some(b)) => a.title != b.title || a.artist != b.artist || a.playing != b.playing || a.session != b.session,
++            (None, None) => false,
++            _ => true,
++        };
++        if changed {
++            let h = HWND_ISL.load(Relaxed) as HWND;
++            if !h.is_null() { unsafe { PostMessageW(h, WM_MEDIA, 0, 0) }; }
+         }
+-    });
++        if absent && m.GetSessions().is_err() {
++            if let Some(t) = manager_token.take() { let _ = m.RemoveCurrentSessionChanged(t); }
++            manager = None;
++        }
++        // Silence pays the cooldown now, so the next real user input has
++        // no extra latency. Repeated duplicates back off up to one second.
++        backoff = if changed { 80 } else { (backoff * 2).clamp(160, 1000) };
++        std::thread::sleep(Duration::from_millis(backoff));
++        if rx.try_recv().is_ok() {
++            poll_media();
++        } else { backoff = 0; }
++    }
+ }
+ 
+ /// One frame: the spring, the fade, the window's place, the drawing; returns whether anything still moves.
+@@ -621,7 +632,7 @@ unsafe fn pointer_in(hwnd: HWND) -> Option<(i32, i32)> {
+ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+     match msg {
+         WM_TIMER | WM_FRAME if msg==WM_FRAME || wp == TIMER => {
+-            if msg==WM_FRAME {FRAME_PENDING.store(false,Relaxed);}
++            if msg==WM_FRAME {FRAME_PENDING.store(false,Relaxed);} else { KillTimer(h, TIMER); }
+             MOVE_PENDING.set(false);
+             // the hover follows the pointer itself: WM_MOUSELEAVE misses a pointer that leaves while the window shrinks
+             let over = pointer_in(h);
+@@ -645,7 +656,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+             let ms = if shape_moves || changed {
+                 FRAME_MS
+             } else if moving {
+-                if personal::prefs().enabled { FRAME_MS } else { 50 }
++                if personal::prefs().enabled { 83 } else { 50 }
+             } else if hover {
+                 FRAME_MS * 4 // watching the pointer over the buttons
+             } else {
+diff --git a/plugins/topbar/src/quick.rs b/plugins/topbar/src/quick.rs
+index 0f73b0028006d5078975a04c917288a73a253081..d4fbe89d47ff4bd9b1f22b75348407713e51ba92 100644
+GIT binary patch
+delta 110
+zcmew`g>mIn#tnY#!pTL6C8<_cnZ-GYc_~&_1^GESn}gUZOqGgLb5fH_Qd2Zw3@Ziy
+jf|AVqJe%Ou;$k3eH~E51Asa-|W)Iss>}H*ES;h(g{wOK9
+
+delta 58
+zcmZ2EmGQ$A#tnY#EJdk_DVr17D@@sQQ&Tb%H8dy3StLx3u@zu1F3!x))6m>pWLpPS
+J#_YO`6#!+>6aWAK
+

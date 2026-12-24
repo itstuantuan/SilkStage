@@ -1,0 +1,2100 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 978fe32..9c8b863 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1261,6 +1261,12 @@ dependencies = [
+  "hashbrown 0.17.1",
+ ]
+ 
++[[package]]
++name = "itoa"
++version = "1.0.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
++
+ [[package]]
+ name = "jni"
+ version = "0.22.5"
+@@ -2576,6 +2582,19 @@ dependencies = [
+  "syn 3.0.10",
+ ]
+ 
++[[package]]
++name = "serde_json"
++version = "1.0.157"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
++dependencies = [
++ "itoa",
++ "memchr",
++ "serde",
++ "serde_core",
++ "zmij",
++]
++
+ [[package]]
+ name = "serde_repr"
+ version = "0.1.21"
+@@ -3019,6 +3038,7 @@ dependencies = [
+  "embed-resource",
+  "image-webp",
+  "rust-glass",
++ "serde_json",
+  "windows",
+  "windows-core",
+  "windows-sys 0.61.2",
+@@ -4144,6 +4164,12 @@ version = "0.6.8"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+ 
++[[package]]
++name = "zmij"
++version = "1.0.23"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
++
+ [[package]]
+ name = "zopfli"
+ version = "0.8.4"
+diff --git a/plugins/topbar/Cargo.toml b/plugins/topbar/Cargo.toml
+index ebf402d..32aa61d 100644
+--- a/plugins/topbar/Cargo.toml
++++ b/plugins/topbar/Cargo.toml
+@@ -13,6 +13,8 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globa
+ windows-core = "0.62" # the #[interface] macro of the touch keyboard switch expands to it
+ windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_System_Rpc", "Win32_System_Wmi", "Win32_Graphics_Gdi", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_FileSystem", "Devices_Radios", "ApplicationModel", "Data_Json", "UI_Notifications", "UI_Notifications_Management", "Foundation_Collections", "Media_Control", "Networking_Connectivity", "Networking_NetworkOperators"] }
+ 
++serde_json = "1"
++
+ [build-dependencies]
+ embed-resource = "3"
+ 
+diff --git a/plugins/topbar/src/custom_island.rs b/plugins/topbar/src/custom_island.rs
+new file mode 100644
+index 0000000..6613035
+--- /dev/null
++++ b/plugins/topbar/src/custom_island.rs
+@@ -0,0 +1,800 @@
++//! topbar: the Dynamic Island, a pill (or a notch hanging from the top edge) in the middle of the top of the
++//! primary screen. Three sizes, animated with a spring between them:
++//!   - slim:     a thin line, when "fold into a thin line" is on and nothing plays, or after a right click;
++//!   - compact:  the clock, or a moving equalizer and the track's title while music plays;
++//!   - expanded: time and date, the track with previous / play-pause / next, the battery.
++//! It opens while the pointer is over it, a click keeps it open (a second click lets it go), a right click opens its menu.
++//! A new track opens it for a few seconds. It hides while a fullscreen app runs.
++//!
++//! It is painted in the bar's colours and transparency (the style, custom colours, opacity), re-read every frame.
++//! The window is layered with per-pixel alpha (UpdateLayeredWindow): GDI draws the content on an opaque canvas,
++//! GDI+ draws the pill's anti-aliased outline as a mask, and the mask becomes the alpha, so the corners stay smooth at
++//! any size (a window region would be jagged).
++use super::*;
++#[path = "island/personal/mod.rs"]
++pub(crate) mod personal;
++use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
++
++const CLASS: &str = "topbar_island";
++const TIMER: usize = 1;
++const FRAME_MS: u32 = 16;
++const IDLE_MS: u32 = 1000; // the clock when nothing moves
++const POLL_MS: u64 = 4500; // the media is read at least this often, whatever moves (the events below are faster)
++const WM_MEDIA: u32 = WM_APP + 41; // a media event came in: show it now
++
++// sizes in logical px (width, height)
++const SLIM: (f32, f32) = (96.0, 6.0);
++const COMPACT: (f32, f32) = (150.0, 32.0);
++const COMPACT_MEDIA: (f32, f32) = (230.0, 32.0);
++const EXPANDED: (f32, f32) = (380.0, 124.0); // with a player: track row + controls row
++const EXPANDED_IDLE: (f32, f32) = (300.0, 84.0); // nothing playing: the time and date
++const TOP_GAP: f32 = 8.0; // above a floating island
++const NOTCH_EXTRA: f32 = 4.0; // a notch is a little taller: its top half sits under the screen edge
++
++#[derive(Clone, Copy, PartialEq, Debug)]
++pub(crate) enum Size {
++    Slim,
++    Compact,
++    Expanded,
++}
++
++struct State {
++    hwnd: HWND,
++    // the animated shape: current and velocity of width and height, logical px
++    w: f32,
++    h: f32,
++    vw: f32,
++    vh: f32,
++    alpha: f32, // fades in and out with the setting / fullscreen
++    hover: bool,
++    pinned: bool,      // a click keeps it open
++    folded: bool,      // a right click folded it to the line until the next click / hover
++    peek_until: u64,   // a new track opens it until this tick
++    hot: i32,          // the media button under the pointer: 0 previous, 1 play / pause, 2 next, -1 none
++    track: String,     // the last title seen, to notice a new one
++    phase: f32,        // the equalizer's animation clock
++    shown: bool,
++    last_frame: u64, // the tick of the last animation step: the spring runs on real time
++    last_poll: u64,
++}
++
++thread_local! {
++    static MOVE_PENDING: Cell<bool> = const { Cell::new(false) };
++    static ST: RefCell<State> = const { RefCell::new(State {
++        hwnd: null_mut(), w: 0.0, h: 0.0, vw: 0.0, vh: 0.0, alpha: 0.0, hover: false, pinned: false, folded: false,
++        peek_until: 0, hot: -1, track: String::new(), phase: 0.0, shown: false, last_frame: 0, last_poll: 0,
++    }) };
++}
++
++static HWND_ISL: AtomicIsize = AtomicIsize::new(0); // for the media events' threads
++
++fn on() -> bool {
++    crate::opt(Opt::Island) != 0
++}
++fn notch() -> bool {
++    crate::opt(Opt::IslandNotch) != 0
++}
++fn slim_allowed() -> bool {
++    crate::opt(Opt::IslandSlim) != 0
++}
++fn media() -> Option<crate::quick::Media> {
++    crate::quick::MEDIA.lock().ok().and_then(|m| m.clone()).filter(|m| !personal::prefs().enabled || !m.track.stale)
++}
++fn now() -> u64 {
++    use std::{sync::OnceLock, time::Instant};
++    static START: OnceLock<(Instant,u64)> = OnceLock::new();
++    let (origin, ticks) = START.get_or_init(|| (Instant::now(), unsafe { GetTickCount64() }));
++    ticks.saturating_add(origin.elapsed().as_millis() as u64)
++}
++
++// A single outstanding frame. Deadlines include the previous drawing time.
++// The worker blocks on the channel when the shape and playback are idle.
++const WM_FRAME: u32 = WM_APP + 42;
++static FRAME_PENDING: AtomicBool = AtomicBool::new(false);
++unsafe fn next_frame(h: HWND) {
++    use std::{sync::{OnceLock, mpsc::{sync_channel, SyncSender}}, time::{Instant, Duration}};
++    static CLOCK: OnceLock<Option<SyncSender<isize>>> = OnceLock::new();
++    if !personal::prefs().enabled { SetTimer(h,TIMER,FRAME_MS,None); return; }
++    if FRAME_PENDING.swap(true,Relaxed) {return;}
++    let clock=CLOCK.get_or_init(|| {
++        let (tx,rx)=sync_channel::<isize>(1);
++        std::thread::Builder::new().name("island-frame".into()).spawn(move || {
++            let interval=Duration::from_nanos(16_666_667);
++            let mut deadline=Instant::now();
++            while let Ok(window)=rx.recv(){
++                let start=Instant::now();
++                if deadline>start { std::thread::sleep(deadline-start); }
++                let sent=Instant::now();
++                deadline=if sent.saturating_duration_since(deadline)>interval/2 { sent+interval } else { deadline+interval };
++                if unsafe { PostMessageW(window as HWND,WM_FRAME,0,0) }==0 {FRAME_PENDING.store(false,Relaxed);}
++            }
++        }).ok().map(|_|tx)
++    });
++    if clock.as_ref().is_some_and(|tx|tx.try_send(h as isize).is_ok()){
++        KillTimer(h,TIMER);
++    }else{
++        FRAME_PENDING.store(false,Relaxed);
++        SetTimer(h,TIMER,FRAME_MS,None);
++    }
++}
++
++/// A fullscreen game, video or presentation, as Windows itself reports it (QUNS_BUSY / D3D fullscreen / presentation).
++/// Not the bar's own rule: a maximized app must never hide the island.
++/// Asked at most twice a second (it is not free, and every animation frame wants it).
++unsafe fn fullscreen_app() -> bool {
++    thread_local! { static FS: Cell<(u64, bool)> = const { Cell::new((0, false)) }; }
++    let (at, v) = FS.get();
++    if now().saturating_sub(at) < 500 {
++        return v;
++    }
++    let mut q = 0;
++    let v = windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut q) >= 0 && matches!(q, 2..=4);
++    FS.set((now(), v));
++    v
++}
++
++/// Which size the island wants now. Pure, so the rules have tests.
++pub(crate) fn target(hover: bool, pinned: bool, folded: bool, peek: bool, slim_ok: bool, playing: bool) -> Size {
++    if hover || pinned || peek {
++        Size::Expanded
++    } else if folded || (slim_ok && !playing) {
++        Size::Slim
++    } else {
++        Size::Compact
++    }
++}
++
++fn dims(s: Size, playing: bool, has_media: bool) -> (f32, f32) {
++    let (w, h) = match s {
++        Size::Slim => SLIM,
++        Size::Compact if playing => COMPACT_MEDIA,
++        Size::Compact => COMPACT,
++        Size::Expanded if has_media => EXPANDED,
++        Size::Expanded => EXPANDED_IDLE,
++    };
++    let (w,h) = if personal::prefs().enabled {
++        match s {
++            Size::Expanded if has_media => (368.,152.),
++            Size::Compact if has_media => (252.,36.),
++            Size::Compact => (112.,34.),
++            _ => (w,h),
++        }
++    } else {(w,h)};
++    (w, h + if notch() { NOTCH_EXTRA } else { 0.0 })
++}
++
++/// One step of a critically-damped-ish spring toward `to` (Apple's island overshoots a touch: so does this).
++pub(crate) fn spring(mut x: f32, mut v: f32, to: f32, dt: f32) -> (f32, f32) {
++    const K: f32 = 700.0; // stiffness: open / close in about a quarter second
++    const D: f32 = 48.0; // damping: a hint of overshoot
++    // small fixed sub-steps: a late frame (50 ms) must not make the spring blow up
++    let n = (dt / 0.004).ceil().max(1.0) as u32;
++    let h = dt / n as f32;
++    for _ in 0..n {
++        v += (K * (to - x) - D * v) * h;
++        x += v * h;
++    }
++    (x, v)
++}
++
++/// The window's top-left y in screen px: under a bar at the top, else at the screen edge (a notch touches it).
++unsafe fn top_y() -> i32 {
++    let base = if at_top() { bar_h() } else { 0 };
++    base + if notch() { 0 } else { sc(TOP_GAP as i32) }
++}
++
++/// Media buttons in the expanded island (previous, play / pause, next), centred in the bottom row, in window px.
++fn media_buttons(w: i32, h: i32) -> [RECT; 3] {
++    let (cx, cy) = (w / 2, h - sc(38));
++    let sq = |x: i32, d: i32| RECT { left: x - d / 2, top: cy - d / 2, right: x - d / 2 + d, bottom: cy - d / 2 + d };
++    [sq(cx - sc(50), sc(32)), sq(cx, sc(40)), sq(cx + sc(50), sc(32))]
++}
++
++/// The expanded island is tall enough for its buttons (they appear once it has grown).
++fn has_controls(h: i32) -> bool {
++    // Art ends at y=66. The centre button starts 58 px above the bottom.
++    h - sc(38) - sc(40) / 2 >= sc(66) + if notch() { sc(4) } else { 0 }
++}
++
++fn controls_visible(h:i32)->bool{
++    if personal::prefs().enabled {h>=sc(148)}else{has_controls(h)}
++}
++
++fn hit(r: &RECT, x: i32, y: i32) -> bool {
++    x >= r.left && x < r.right && y >= r.top && y < r.bottom
++}
++
++/// Creates the window once (on the bar's thread) and shows or hides it for the setting. Safe to call any time.
++pub(crate) unsafe fn update() {
++    if ST.with_borrow(|s| s.hwnd.is_null()) {
++        if !on() {
++            return; // nothing to make until it is switched on
++        }
++        let hi = GetModuleHandleW(null());
++        let class = wide(CLASS);
++        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_HAND), lpszClassName: class.as_ptr(), ..zeroed() });
++        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null());
++        if h.is_null() {
++            return;
++        }
++        let m = media();
++        let playing = m.as_ref().is_some_and(|m| m.playing);
++        let (w0, h0) = dims(target(false, false, false, false, slim_allowed(), playing), playing, m.is_some());
++        ST.with_borrow_mut(|s| {
++            s.hwnd = h;
++            HWND_ISL.store(h as isize, Relaxed);
++            (s.w, s.h) = (w0 * 0.4, h0 * 0.6); // grows in from a smaller pill
++        });
++    }
++    poll_media();
++
++    let h = ST.with_borrow(|s| s.hwnd);
++    next_frame(h); // step() fades it in or out and slows the timer when it rests
++}
++
++/// A one-slot mailbox coalesces WinRT notifications. Never call the player
++/// from its own event callbacks (some players notify again on a read).
++pub(crate) fn poll_media() {
++    use std::sync::{OnceLock, mpsc::{sync_channel, SyncSender}};
++    static WAKE: OnceLock<SyncSender<()>> = OnceLock::new();
++    let tx = WAKE.get_or_init(|| {
++        let (tx, rx) = sync_channel(1);
++        std::thread::spawn(move || media_worker(rx));
++        tx
++    });
++    let _ = tx.try_send(());
++}
++
++fn media_worker(rx: std::sync::mpsc::Receiver<()>) {
++    use windows::Foundation::TypedEventHandler;
++    use windows::Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager};
++    use std::time::Duration;
++    unsafe {
++        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
++    }
++    let mut manager: Option<Manager> = None;
++    let mut hooked: Option<(Session, i64, i64)> = None;
++    let mut manager_token = None;
++    let mut backoff = 0;
++    while rx.recv().is_ok() {
++        // A quiet player wakes instantly. Bound sustained feedback even
++        // when every read produces a fresh PlaybackInfoChanged event.
++        let _ = rx.try_recv();
++        if manager.is_none() {
++            manager = Manager::RequestAsync().and_then(|a| a.join()).ok();
++            if let Some(m) = &manager {
++                manager_token = m.CurrentSessionChanged(&TypedEventHandler::new(|_, _| {
++                    poll_media();
++                    Ok(())
++                })).ok();
++            }
++        }
++        let Some(m) = &manager else { backoff = 1000; continue };
++        let next = crate::quick::preferred_session(m);
++        if next.as_ref() != hooked.as_ref().map(|x| &x.0) {
++            if let Some((old, a, b)) = hooked.take() {
++                let _ = old.RemoveMediaPropertiesChanged(a);
++                let _ = old.RemovePlaybackInfoChanged(b);
++            }
++            if let Some(s) = next.clone() {
++                let a = s.MediaPropertiesChanged(&TypedEventHandler::new(|_, _| {
++                    poll_media(); Ok(())
++                }));
++                let b = s.PlaybackInfoChanged(&TypedEventHandler::new(|_, _| {
++                    poll_media(); Ok(())
++                }));
++                hooked = Some((s, a.unwrap_or(0), b.unwrap_or(0)));
++            }
++        }
++        let old = media();
++        let absent = next.is_none();
++        crate::quick::read_selected(next);
++        let new = media();
++        let changed = match (&old, &new) {
++            (Some(a), Some(b)) => a.title != b.title || a.artist != b.artist || a.playing != b.playing || a.session != b.session,
++            (None, None) => false,
++            _ => true,
++        };
++        if changed {
++            let h = HWND_ISL.load(Relaxed) as HWND;
++            if !h.is_null() { unsafe { PostMessageW(h, WM_MEDIA, 0, 0) }; }
++        }
++        if absent && m.GetSessions().is_err() {
++            if let Some(t) = manager_token.take() { let _ = m.RemoveCurrentSessionChanged(t); }
++            manager = None;
++        }
++        // Silence pays the cooldown now, so the next real user input has
++        // no extra latency. Repeated duplicates back off up to one second.
++        backoff = if changed { 80 } else { (backoff * 2).clamp(160, 1000) };
++        std::thread::sleep(Duration::from_millis(backoff));
++        if rx.try_recv().is_ok() {
++            poll_media();
++        } else { backoff = 0; }
++    }
++}
++
++/// One frame: the spring, the fade, the window's place, the drawing; returns whether anything still moves.
++unsafe fn step() -> bool {
++    let prefs = personal::prefs();
++    let (fs, focus) = if prefs.enabled { personal::context() } else { (fullscreen_app(), false) };
++    let want_on = on() && !fs;
++    let m = media();
++    let playing = m.as_ref().is_some_and(|m| m.playing);
++    let t = now();
++    let (hwnd, moving) = ST.with_borrow_mut(|s| {
++        // a new track peeks for 3 s
++        let title = m.as_ref().map(|m| m.title.clone()).unwrap_or_default();
++        if !prefs.enabled && !title.is_empty() && title != s.track && !s.track.is_empty() {
++            s.peek_until = t + 3000;
++        }
++        s.track = title;
++        let keep_open = playing && !s.folded && crate::opt(Opt::IslandKeepOpen) != 0;
++        let size = target(s.hover, s.pinned || keep_open, s.folded, t < s.peek_until, slim_allowed(), playing);
++        let size = if prefs.enabled {personal::size(size, focus, s.hover, prefs.hover_only)} else { size };
++        let (tw, th) = dims(size, playing, m.is_some());
++        // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
++        let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
++        s.last_frame = t;
++        (s.w, s.vw) = spring(s.w, s.vw, tw, dt);
++        (s.h, s.vh) = spring(s.h, s.vh, th, dt);
++        let ta = if want_on { 1.0 } else { 0.0 };
++        s.alpha += (ta - s.alpha) * 0.25;
++        if (s.alpha - ta).abs() < 0.01 {
++            s.alpha = ta;
++        }
++        if playing {
++            s.phase = (s.phase + dt) % 3600.;
++        }
++        let settled = (s.w - tw).abs() < 0.3 && (s.h - th).abs() < 0.3 && s.vw.abs() < 1.0 && s.vh.abs() < 1.0 && s.alpha == ta;
++        if settled {
++            (s.w, s.h, s.vw, s.vh) = (tw, th, 0.0, 0.0);
++        }
++        // the equalizer moves while music plays in the compact size; an expanded island shows the play state instead
++        let animating = !settled || (playing && (prefs.enabled || size == Size::Compact) && s.alpha > 0.0);
++        (s.hwnd, animating)
++    });
++    let alpha = ST.with_borrow(|s| s.alpha);
++    if alpha <= 0.0 {
++        if ST.with_borrow(|s| s.shown) {
++            ShowWindow(hwnd, SW_HIDE);
++            ST.with_borrow_mut(|s| s.shown = false);
++        }
++        return moving;
++    }
++    render(hwnd, m.as_ref());
++    moving
++}
++
++/// Draws the island into a 32-bit top-down DIB and hands it to the layered window.
++unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
++    let (lw, lh, alpha, phase, hot, expanded_ish) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.h > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0));
++    let (w, h) = (sc(lw.round() as i32).max(2), sc(lh.round() as i32).max(2));
++    let sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
++    let sy = top_y();
++
++    let screen = GetDC(null_mut());
++    let dc = CreateCompatibleDC(screen);
++    let mut bi: BITMAPINFO = zeroed();
++    bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..zeroed() };
++    let mut bits: *mut std::ffi::c_void = null_mut();
++    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
++    if bmp.is_null() || bits.is_null() {
++        DeleteDC(dc);
++        ReleaseDC(null_mut(), screen);
++        return;
++    }
++    let old = SelectObject(dc, bmp);
++    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
++
++    // 1. the mask: the pill (or the notch, its top corners square under the screen edge) in white, anti-aliased
++    px.fill(0);
++    let custom=personal::prefs().enabled;
++    let glass=custom && personal::prefs().glass;
++    let radius = (h as f32).min(sc(if notch() { 52 } else if glass { 56 } else { 76 }) as f32); // corner diameter: a capsule while small, soft corners when open
++    pill_mask(dc, w, h, radius, notch());
++    let mask: Vec<u8> = px.iter().map(|p| (p >> 8 & 0xFF) as u8).collect(); // green channel = coverage
++
++    // 2. the content on the bar's own colours, a hairline of its line colour around it
++    let p = pal();
++    let dib = |c: u32| (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255); // COLORREF -> DIB pixel
++    px.fill(dib(p.line));
++    let inset = sc(1).max(1) as f32;
++    let (iy, ih) = if notch() { (0.0, h as f32 - inset) } else { (inset, h as f32 - 2.0 * inset) };
++    gp_rounded(dc, inset, iy, w as f32 - 2.0 * inset, ih, (radius - 2.0 * inset).max(1.0), notch(), 0xFF00_0000 | dib(p.bg));
++    GdiFlush();
++    if glass {personal::surface(px,w,h,radius,!style().light());}
++    let surface=if custom {px.to_vec()}else{Vec::new()};
++    SetBkMode(dc, TRANSPARENT as i32);
++    let fonts = island_fonts();
++    let (white, dim, accent) = (p.text, p.dim, p.accent);
++    let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
++    let (time, _) = clock_texts();
++    if custom && h>sc(14) && let Some(media)=m {
++        personal::paint(dc,w,h,media,&fonts,phase,hot,px,&surface);
++    } else if h > sc(14) {
++        if expanded_ish {
++            let y = |v: i32| top_pad + sc(v);
++            let (pct, ac) = BAT.get();
++            let bat_c = if ac { rgb(48, 209, 88) } else if pct <= 15 { rgb(255, 69, 58) } else { dim };
++            match m {
++                Some(m) => {
++                    // top row: a tile in the accent's tint, title over artist, the equalizer while it plays
++                    let art = RECT { left: sc(18), top: y(18), right: sc(66), bottom: y(66) };
++                    round_fill(dc, art, mix(p.bg, accent, 0.28), sc(24) as f32);
++                    SelectObject(dc, fonts.art);
++                    text(dc, "\u{EC4F}", art, accent, DT_CENTER); // music note
++                    let right = w - sc(if m.playing { 52 } else { 22 });
++                    SelectObject(dc, fonts.title);
++                    let title = if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题", es: "Sin título", de: "Ohne Titel", fr: "Sans titre", tr: "Başlıksız", tw: "未命名") } else { m.title.as_str() };
++                    text(dc, title, RECT { left: sc(78), top: y(18), right, bottom: y(42) }, white, DT_LEFT);
++                    SelectObject(dc, fonts.small);
++                    text(dc, &m.artist, RECT { left: sc(78), top: y(42), right, bottom: y(62) }, dim, DT_LEFT);
++                    if m.playing {
++                        equalizer(dc, w - sc(40), y(42), phase, accent);
++                    }
++                    // bottom row: time | previous, play / pause, next | battery
++                    let cy = h - sc(38);
++                    text(dc, &time, RECT { left: sc(22), top: cy - sc(10), right: w / 2 - sc(70), bottom: cy + sc(10) }, dim, DT_LEFT);
++                    let btn = media_buttons(w, h);
++                    if has_controls(h) {
++                        SelectObject(dc, fonts.glyph);
++                        for (i, r) in btn.iter().enumerate() {
++                            let d = (r.bottom - r.top) as f32;
++                            if i == 1 {
++                                round_fill(dc, *r, if hot == 1 { mix(accent, white, 0.15) } else { accent }, d);
++                                text(dc, if m.playing { "\u{E769}" } else { "\u{E768}" }, *r, on_accent(), DT_CENTER);
++                            } else {
++                                if hot == i as i32 {
++                                    round_fill(dc, *r, p.hover, d);
++                                }
++                                text(dc, if i == 0 { "\u{E892}" } else { "\u{E893}" }, *r, white, DT_CENTER);
++                            }
++                        }
++                    }
++                    if pct >= 0 {
++                        let r = RECT { left: w / 2 + sc(70), top: cy - sc(10), right: w - sc(22), bottom: cy + sc(10) };
++                        battery(dc, r, pct, ac, bat_c, dim, &fonts);
++                    }
++                }
++                None => {
++                    // nothing playing: a big clock and the date, the battery at the right
++                    SelectObject(dc, fonts.big);
++                    text(dc, &time, RECT { left: sc(24), top: y(12), right: w - sc(90), bottom: y(48) }, white, DT_LEFT);
++                    SelectObject(dc, fonts.small);
++                    text(dc, &long_date(), RECT { left: sc(25), top: y(48), right: w - sc(90), bottom: y(68) }, dim, DT_LEFT);
++                    if pct >= 0 {
++                        let cy = top_pad + (h - top_pad) / 2;
++                        battery(dc, RECT { left: w - sc(110), top: cy - sc(10), right: w - sc(24), bottom: cy + sc(10) }, pct, ac, bat_c, dim, &fonts);
++                    }
++                }
++            }
++        } else if let Some(m) = m.filter(|m| m.playing) {
++            // compact with music: the equalizer on the left, the title on the right
++            let mid = top_pad + (h - top_pad) / 2;
++            equalizer(dc, sc(16), mid, phase, accent);
++            SelectObject(dc, fonts.small);
++            text(dc, &m.title, RECT { left: sc(44), top: top_pad, right: w - sc(16), bottom: h }, white, DT_LEFT);
++        } else {
++            // compact: the clock
++            SelectObject(dc, fonts.semi);
++            text(dc, &time, RECT { left: 0, top: top_pad, right: w, bottom: h }, white, DT_CENTER);
++        }
++    }
++
++    // 3. coverage -> premultiplied alpha; GDI left alpha 0 everywhere, so it is set from the mask alone
++    // Keep the rounded mask and fullscreen fade, but give controls a solid surface.
++    let opacity = if expanded_ish || ST.with_borrow(|s| s.hover) { 100 } else { i18n::style::bar_opacity() };
++    GdiFlush();
++    let opacity=if glass { 90 + ((lh-36.).clamp(0.,116.)*8./116.) as u8 } else {opacity};
++    let a_all = (alpha.clamp(0.0, 1.0) * 255.0 * opacity as f32 / 100.0) as u32;
++    for (pixel,(p, &c)) in px.iter_mut().zip(mask.iter()).enumerate() {
++        let a = if glass && (*p & 0xffffff) != (surface[pixel] & 0xffffff) {
++            (c as f32 * alpha) as u32
++        } else {c as u32 * a_all / 255};
++        let (r, g, b) = ((*p >> 16 & 255) * a / 255, (*p >> 8 & 255) * a / 255, (*p & 255) * a / 255);
++        *p = a << 24 | r << 16 | g << 8 | b;
++    }
++
++    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
++    let (dst, size, src) = (POINT { x: sx, y: sy }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
++    UpdateLayeredWindow(hwnd, screen, &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
++    if !ST.with_borrow(|s| s.shown) {
++        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
++        ST.with_borrow_mut(|s| s.shown = true);
++    }
++    SelectObject(dc, old);
++    DeleteObject(bmp);
++    DeleteDC(dc);
++    ReleaseDC(null_mut(), screen);
++}
++
++/// The battery glyph and its percent, right-aligned in `r`.
++unsafe fn battery(dc: HDC, r: RECT, pct: i32, ac: bool, glyph_c: u32, text_c: u32, fonts: &Fonts) {
++    SelectObject(dc, fonts.small);
++    let pr = RECT { left: r.right - sc(40), ..r };
++    text(dc, &format!("{pct}%"), pr, text_c, DT_RIGHT);
++    SelectObject(dc, fonts.glyph);
++    text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, RECT { left: pr.left - sc(28), right: pr.left - sc(4), ..r }, glyph_c, DT_CENTER);
++}
++
++/// "Sun, 13 Dec" in the user's language.
++unsafe fn long_date() -> String {
++    let mut t: SYSTEMTIME = zeroed();
++    GetLocalTime(&mut t);
++    let mut b = [0u16; 64];
++    let n = GetDateFormatW(0x0400, 0, &t, wide("ddd, d MMM").as_ptr(), b.as_mut_ptr(), 64).max(1) as usize - 1;
++    String::from_utf16_lossy(&b[..n])
++}
++
++/// Four bars that bounce out of step, centred on `mid`, starting at `x`.
++unsafe fn equalizer(dc: HDC, x: i32, mid: i32, phase: f32, c: u32) {
++    let (bw, gap, maxh) = (sc(3).max(2), sc(2).max(1), sc(14) as f32);
++    for i in 0..4 {
++        let k = (phase * (5.0 + i as f32 * 1.7) + i as f32 * 1.3).sin() * 0.5 + 0.5;
++        let bh = (maxh * (0.3 + 0.7 * k)).round() as i32;
++        let bx = x + i * (bw + gap);
++        round_fill(dc, RECT { left: bx, top: mid - bh / 2, right: bx + bw, bottom: mid - bh / 2 + bh }, c, bw as f32);
++    }
++}
++
++/// An anti-aliased rounded rectangle in `c` (GDI+), whatever the style: the island is always round.
++unsafe fn round_fill(dc: HDC, r: RECT, c: u32, d: f32) {
++    let argb = 0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
++    gp_rounded(dc, r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, d, false, argb);
++}
++
++/// The pill's shape in white on black: `d` is the corner diameter; a notch keeps square top corners.
++unsafe fn pill_mask(dc: HDC, w: i32, h: i32, d: f32, square_top: bool) {
++    gp_rounded(dc, 0.0, 0.0, w as f32, h as f32, d, square_top, 0xFFFF_FFFF);
++}
++
++unsafe fn gp_rounded(dc: HDC, x: f32, y: f32, w: f32, h: f32, d: f32, square_top: bool, argb: u32) {
++    if w <= 0.0 || h <= 0.0 {
++        return;
++    }
++    let mut g: *mut GpGraphics = null_mut();
++    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
++        // no GDI+: a plain GDI round rect (jagged, but there)
++        let b = CreateSolidBrush((argb >> 16 & 255) | (argb & 0xFF00) | (argb & 255) << 16);
++        let (ob, op) = (SelectObject(dc, b), SelectObject(dc, GetStockObject(NULL_PEN)));
++        RoundRect(dc, x as i32, y as i32, (x + w) as i32 + 1, (y + h) as i32 + 1, d as i32, d as i32);
++        SelectObject(dc, ob);
++        SelectObject(dc, op);
++        DeleteObject(b);
++        return;
++    }
++    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
++    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
++    let d = d.min(w).min(h).max(0.5);
++    let mut path: *mut GpPath = null_mut();
++    GdipCreatePath(FillModeAlternate, &mut path);
++    if square_top {
++        // straight across the top edge, round at the bottom
++        windows_sys::Win32::Graphics::GdiPlus::GdipAddPathLine(path, x, y, x + w, y);
++        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
++        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
++    } else {
++        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
++        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
++        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
++        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
++    }
++    GdipClosePathFigure(path);
++    let mut br: *mut GpSolidFill = null_mut();
++    GdipCreateSolidFill(argb, &mut br);
++    GdipFillPath(g, br as *mut GpBrush, path);
++    GdipDeleteBrush(br as *mut GpBrush);
++    GdipDeletePath(path);
++    GdipDeleteGraphics(g);
++}
++
++struct Fonts {
++    big: HFONT,
++    semi: HFONT,
++    title: HFONT,
++    small: HFONT,
++    glyph: HFONT,
++    art: HFONT,
++}
++
++thread_local! {
++    static FONTS: RefCell<Option<(Fonts, u32)>> = const { RefCell::new(None) };
++}
++
++/// The island's fonts, made again when the scale changes.
++unsafe fn island_fonts() -> Fonts {
++    let key = SCALE.get().to_bits();
++    FONTS.with_borrow_mut(|f| {
++        if f.as_ref().is_none_or(|(_, k)| *k != key) {
++            if let Some((old, _)) = f.take() {
++                for h in [old.big, old.semi, old.title, old.small, old.glyph, old.art] {
++                    DeleteObject(h);
++                }
++            }
++            // always the system sans (Segoe UI Variable / Segoe UI): the island looks modern in every style, colours still follow it
++            let (face, gface) = (wide(winrust_common::style::sans_face()), wide(winrust_common::style::icon_face()));
++            let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
++            *f = Some((Fonts { big: font(&face, 30, 600), semi: font(&face, 14, 600), title: font(&face, 15, 600), small: font(&face, 13, 400), glyph: font(&gface, 16, 400), art: font(&gface, 22, 400) }, key));
++        }
++        let (x, _) = f.as_ref().unwrap();
++        Fonts { big: x.big, semi: x.semi, title: x.title, small: x.small, glyph: x.glyph, art: x.art }
++    })
++}
++
++/// The pointer in window px, if it is over the island's rectangle.
++unsafe fn pointer_in(hwnd: HWND) -> Option<(i32, i32)> {
++    let mut p: POINT = zeroed();
++    let mut r: RECT = zeroed();
++    GetCursorPos(&mut p);
++    GetWindowRect(hwnd, &mut r);
++    (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom).then(|| (p.x - r.left, p.y - r.top))
++}
++
++unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
++    match msg {
++        WM_TIMER | WM_FRAME if msg==WM_FRAME || wp == TIMER => {
++            if msg==WM_FRAME {FRAME_PENDING.store(false,Relaxed);} else { KillTimer(h, TIMER); }
++            MOVE_PENDING.set(false);
++            // the hover follows the pointer itself: WM_MOUSELEAVE misses a pointer that leaves while the window shrinks
++            let over = pointer_in(h);
++            let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
++            let hot = over.filter(|_| controls_visible(hh)).and_then(|(x, y)| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).map_or(-1, |i| i as i32);
++            let changed = ST.with_borrow_mut(|s| {
++                let hover = over.is_some() && s.alpha > 0.5;
++                let c = s.hover != hover || s.hot != hot;
++                if hover && !s.hover {
++                    s.folded = false; // hovering a folded line opens it again
++                }
++                (s.hover, s.hot) = (hover, hot);
++                c
++            });
++            // Bound the first spring step after a long idle so the initial shape is visible.
++            if changed { ST.with_borrow_mut(|s| s.last_frame=s.last_frame.max(now().saturating_sub(16))); }
++            let moving = step() || changed;
++            // full frame rate only while the shape moves; the stock equalizer alone gets 20 fps; at rest once a second
++            let (hover, alpha) = ST.with_borrow(|s| (s.hover, s.alpha));
++            let shape_moves = ST.with_borrow(|s| s.vw.abs() > 1.0 || s.vh.abs() > 1.0 || (s.alpha > 0.0 && s.alpha < 1.0));
++            let ms = if shape_moves || changed {
++                FRAME_MS
++            } else if moving {
++                if personal::prefs().enabled { 83 } else { 50 }
++            } else if hover {
++                FRAME_MS * 4 // watching the pointer over the buttons
++            } else {
++                retop(h);
++                IDLE_MS
++            };
++            // the media is read on time whatever moves: the equalizer's 50 ms ticks used to skip the poll for good
++            let t = now();
++            if ST.with_borrow(|s| t.saturating_sub(s.last_poll) >= POLL_MS) {
++                ST.with_borrow_mut(|s| s.last_poll = t);
++                poll_media();
++            }
++            if !on() && alpha == 0.0 {
++                KillTimer(h, TIMER); // switched off: nothing runs until update() is called again
++            } else {
++                if ms==FRAME_MS {next_frame(h);} else {SetTimer(h, TIMER, ms, None);}
++            }
++            0
++        }
++        WM_MEDIA => {
++            next_frame(h); // the new track (and its 3 s peek) at once
++            0
++        }
++        WM_MOUSEMOVE => {
++            // Resetting the same timer on every move can postpone the first
++            // hover frame indefinitely on high-rate mice.
++            if !MOVE_PENDING.replace(true) {
++                next_frame(h);
++            }
++            0
++        }
++        WM_LBUTTONDOWN => {
++            let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16 & 0xFFFF) as i16 as i32);
++            let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
++            let button = (controls_visible(hh) && media().is_some_and(|m|m.session.is_some())).then(|| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).flatten();
++            match button {
++                Some(i) => crate::quick::media(i as u8),
++                None => ST.with_borrow_mut(|s| {
++                    s.pinned = !s.pinned;
++                    s.folded = false;
++                }),
++            }
++            next_frame(h);
++            0
++        }
++        WM_RBUTTONUP => {
++            let menu = CreatePopupMenu();
++            if menu.is_null() { return 0; }
++            let settings = t!("Настройки острова", "Island settings", ja: "アイランドの設定", pt: "Configurações da ilha", zh: "灵动岛设置");
++            let fold = t!("Свернуть", "Fold", ja: "たたむ", pt: "Recolher", zh: "收起");
++            AppendMenuW(menu, MF_STRING, 1, wide(settings).as_ptr());
++            AppendMenuW(menu, MF_STRING, 2, wide(fold).as_ptr());
++            let mut pt = POINT { x: 0, y: 0 };
++            GetCursorPos(&mut pt);
++            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
++            DestroyMenu(menu);
++            if cmd == 1 { settings::island_settings(); }
++            if cmd != 2 { return 0; }
++            ST.with_borrow_mut(|s| {
++                s.folded = true;
++                s.pinned = false;
++                s.peek_until = 0;
++                s.hover = false;
++            });
++            next_frame(h);
++            0
++        }
++        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
++        WM_SETCURSOR => {
++            SetCursor(LoadCursorW(null_mut(), IDC_HAND));
++            1
++        }
++        _ => DefWindowProcW(h, msg, wp, lp),
++    }
++}
++
++/// Wakes the island for a change it should show at once (fullscreen came or went); does nothing while it is off.
++pub(crate) unsafe fn wake() {
++    let h = ST.with_borrow(|s| s.hwnd);
++    if !h.is_null() {
++        retop(h);
++        next_frame(h);
++    }
++}
++
++/// Another app may have put itself in the top band: take the top again (no move, no size, no activation).
++unsafe fn retop(h: HWND) {
++    if ST.with_borrow(|s| s.shown) {
++        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn hover_pin_and_peek_open_it() {
++        for (hover, pinned, peek) in [(true, false, false), (false, true, false), (false, false, true)] {
++            assert_eq!(target(hover, pinned, false, peek, true, false), Size::Expanded);
++        }
++        // a hover wins over a fold (the proc clears the fold on hover anyway)
++        assert_eq!(target(true, false, true, false, false, true), Size::Expanded);
++    }
++
++    #[test]
++    fn folds_when_asked_or_idle_with_slim_on() {
++        assert_eq!(target(false, false, true, false, false, true), Size::Slim);
++        assert_eq!(target(false, false, false, false, true, false), Size::Slim);
++        // music keeps it compact even with slim on
++        assert_eq!(target(false, false, false, false, true, true), Size::Compact);
++        assert_eq!(target(false, false, false, false, false, false), Size::Compact);
++    }
++
++    #[test]
++    fn spring_settles_on_the_target() {
++        let (mut x, mut v) = (0.0f32, 0.0f32);
++        let mut peak = 0.0f32;
++        for _ in 0..120 {
++            (x, v) = spring(x, v, 100.0, 1.0 / 60.0);
++            peak = peak.max(x);
++        }
++        assert!((x - 100.0).abs() < 0.5, "x = {x}");
++        assert!(peak < 110.0, "overshoots too much: {peak}");
++    }
++
++    #[test]
++    fn media_controls_do_not_overlap_the_art_while_growing() {
++        assert!(!has_controls(sc(110)));
++        assert!(has_controls(sc(124) + if notch() { sc(4) } else { 0 }));
++    }
++
++    #[test]
++    fn media_buttons_sit_inside_the_expanded_island() {
++        let (w, h) = (380, 124);
++        let b = media_buttons(w, h);
++        assert!(b[0].right <= b[1].left && b[1].right <= b[2].left);
++        assert!(b.iter().all(|r| r.left >= 0 && r.right <= w && r.top >= 0 && r.bottom <= h));
++    }
++}
+diff --git a/plugins/topbar/src/island.rs b/plugins/topbar/src/island.rs
+index a982070..ae3bf71 100644
+--- a/plugins/topbar/src/island.rs
++++ b/plugins/topbar/src/island.rs
+@@ -280,7 +280,14 @@ fn pos_now(m: &crate::quick::Media) -> i64 {
+ }
+ 
+ /// Creates the window once (on the bar's thread) and shows or hides it for the setting. Safe to call any time.
++pub(crate) use crate::custom_island::personal;
++
++pub(crate) fn poll_media() {
++    if personal::prefs().enabled { crate::custom_island::poll_media(); } else { poll_stock_media(); }
++}
++
+ pub(crate) unsafe fn update() {
++    if personal::prefs().enabled { return crate::custom_island::update(); }
+     if ST.with_borrow(|s| s.hwnd.is_null()) {
+         if !on() {
+             return; // nothing to make until it is switched on
+@@ -310,7 +317,7 @@ pub(crate) unsafe fn update() {
+ }
+ 
+ /// Reads the media session on a worker thread (WinRT calls wait); one at a time.
+-fn poll_media() {
++fn poll_stock_media() {
+     if POLLING.swap(true, Relaxed) {
+         return;
+     }
+@@ -1133,6 +1140,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+ 
+ /// Wakes the island for a change it should show at once (fullscreen came or went); does nothing while it is off.
+ pub(crate) unsafe fn wake() {
++    if personal::prefs().enabled { return crate::custom_island::wake(); }
+     let h = ST.with_borrow(|s| s.hwnd);
+     if !h.is_null() {
+         retop(h);
+diff --git a/plugins/topbar/src/island/personal/glass.rs b/plugins/topbar/src/island/personal/glass.rs
+new file mode 100644
+index 0000000..8593b9b
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/glass.rs
+@@ -0,0 +1,70 @@
++use std::cell::RefCell;
++
++// Frosted tint and a curved reflection at the lip. No desktop sampling or capture.
++pub fn surface(px: &mut [u32], w: i32, h: i32, radius: f32, dark: bool) {
++    type Layer = ((i32, i32, u32, bool), Vec<u32>);
++    thread_local! {static LAYER: RefCell<Option<Layer>>=const{RefCell::new(None)};}
++    let key = (w, h, radius.to_bits(), dark);
++    if LAYER.with_borrow(|layer| {
++        if let Some((_, saved)) = layer.as_ref().filter(|(k, _)| *k == key) {
++            px.copy_from_slice(saved);
++            true
++        } else {
++            false
++        }
++    }) {
++        return;
++    }
++    let (fw, fh) = (w as f32, h as f32);
++    let r = radius * 0.5;
++    let base = if dark {
++        [25.0, 30.0, 43.0]
++    } else {
++        [237.0, 245.0, 255.0]
++    };
++    for (y, row) in px.chunks_exact_mut(w as usize).enumerate() {
++        let v = (y as f32 + 0.5) / fh;
++        let iy = (y as f32 + 0.5 - fh * 0.5).abs() - (fh * 0.5 - r);
++        for (x, p) in row.iter_mut().enumerate() {
++            let u = (x as f32 + 0.5) / fw;
++            let ix = (x as f32 + 0.5 - fw * 0.5).abs() - (fw * 0.5 - r);
++            let edge = r - if ix > 0. && iy > 0. {
++                (ix * ix + iy * iy).sqrt()
++            } else {
++                ix.max(iy)
++            };
++            let rim = (1.0 - edge / 2.1).clamp(0., 1.);
++            let shine = (1.0 - (u + v * 0.26 - 0.21).abs() * 2.8).max(0.);
++            let glow = (1.0 - v).powi(4) * (0.32 + 0.68 * shine) + 0.13 * shine;
++            let lift = if dark {
++                glow * 36.0 + rim * (88.0 - 56.0 * v)
++            } else {
++                glow * 21.0 + rim * (42.0 - 77.0 * v)
++            };
++            let tone =
++                |i: usize| (base[i] + lift - ((u - 0.5).abs() * v * 10.0)).clamp(0., 255.) as u32;
++            *p = (tone(0) << 16) | (tone(1) << 8) | tone(2);
++        }
++    }
++    LAYER.set(Some((key, px.to_vec())));
++}
++pub fn smooth(t: f32) -> f32 {
++    let t = t.clamp(0., 1.);
++    t * t * (3. - 2. * t)
++}
++pub fn blend(bg: u32, fg: u32, t: f32) -> u32 {
++    let weight = (255. * t) as u32;
++    let c = |s: u32| {
++        ((((bg >> s) & 255) * (255 - weight) + ((fg >> s) & 255) * weight + 127) / 255) << s
++    };
++    c(0) | c(8) | c(16)
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn crossfade_limits() {
++        assert_eq!(blend(0x123456, 0xfafafa, smooth(-1.)), 0x123456);
++        assert_eq!(blend(0x123456, 0xfafafa, smooth(2.)), 0xfafafa);
++    }
++}
+diff --git a/plugins/topbar/src/island/personal/lyrics.rs b/plugins/topbar/src/island/personal/lyrics.rs
+new file mode 100644
+index 0000000..f697a7f
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/lyrics.rs
+@@ -0,0 +1,280 @@
++//! Only QQ Music and NetEase sessions may request remote lyrics. All I/O stays off the window thread.
++use super::Media;
++use std::{
++    io::{Read, Write},
++    path::{Path, PathBuf},
++    sync::Mutex,
++    time::Instant,
++};
++
++type Lines = Vec<(u64, String)>;
++struct Entry {
++    key: u64,
++    lines: Lines,
++    checked: Instant,
++    loading: bool,
++}
++static ACTIVE: Mutex<Option<Entry>> = Mutex::new(None);
++
++fn stamp(t: &str) -> Option<u64> {
++    let (m, s) = t.split_once(':')?;
++    let (s, ms) = s.split_once('.').unwrap_or((s, "0"));
++    let sec = s.parse::<u64>().ok()?;
++    let min = m.parse::<u64>().ok()?;
++    if min > 1440 || sec >= 60 || ms.len() > 3 || ms.is_empty() {
++        return None;
++    }
++    Some((min * 60 + sec) * 1000 + ms.parse::<u64>().ok()? * 10u64.pow(3 - ms.len() as u32))
++}
++fn parse(lrc: &str) -> Lines {
++    let mut out = vec![];
++    let mut offset = 0i64;
++    for line in lrc.trim_start_matches('\u{feff}').lines().take(6000) {
++        let mut rest = line.trim();
++        let mut stamps = Vec::new();
++        while let Some((tag, tail)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
++            if let Some(v) = tag.strip_prefix("offset:") {
++                offset = v.trim().parse::<i64>().unwrap_or(0).clamp(-60000, 60000);
++            }
++            if let Some(ms) = stamp(tag) {
++                stamps.push(ms)
++            }
++            rest = tail;
++        }
++        let text: String = rest.trim().chars().take(220).collect();
++        for t in stamps.into_iter().take(8) {
++            out.push((t, text.clone()));
++        }
++    }
++    for (t, _) in &mut out {
++        *t = t.saturating_add_signed(-offset);
++    }
++    out.sort_by_key(|x| x.0);
++    out.dedup_by_key(|x| x.0);
++    out
++}
++#[derive(Debug, PartialEq)]
++pub(super) struct Cue {
++    pub text: String,
++    pub age: u64,
++    pub span: u64,
++}
++fn at(lines: &Lines, ms: u64) -> Option<Cue> {
++    let i = lines.partition_point(|v| v.0 <= ms).checked_sub(1)?;
++    let (t, line) = &lines[i];
++    (!line.is_empty() && ms - *t < 16000).then(|| Cue {
++        text: line.clone(),
++        age: ms - *t,
++        span: lines.get(i + 1).map_or(5500, |next| next.0 - *t).min(16000),
++    })
++}
++fn safe(s: &str) -> String {
++    s.chars()
++        .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
++        .take(90)
++        .collect()
++}
++fn local(file: &Path) -> Option<Lines> {
++    let mut buf = String::new();
++    std::fs::File::open(file)
++        .ok()?
++        .take(512 * 1024)
++        .read_to_string(&mut buf)
++        .ok()?;
++    let l = parse(&buf);
++    (!l.is_empty()).then_some(l)
++}
++fn encode(s: &str) -> String {
++    s.bytes()
++        .map(|b| {
++            if b.is_ascii_alphanumeric() {
++                char::from(b).to_string()
++            } else {
++                format!("%{b:02X}")
++            }
++        })
++        .collect()
++}
++fn matches_artist(a: &str, b: &str) -> bool {
++    let norm = |v: &str| {
++        v.replace(" & ", ",")
++            .replace("/", ",")
++            .split(",")
++            .map(|s| s.trim().to_lowercase())
++            .collect::<Vec<_>>()
++    };
++    norm(a) == norm(b)
++        || (a.trim() == "许嵩"
++            && matches!(
++                b.trim().to_ascii_lowercase().as_str(),
++                "vae xu" | "xu, song" | "xu, vae" | "vae" | "song xu"
++            ))
++}
++fn fetch(artist: &str, title: &str, seconds: f64) -> Option<String> {
++    use std::os::windows::process::CommandExt;
++    let url = format!(
++        "https://lrclib.net/api/search?artist_name={}&track_name={}",
++        encode(if artist.trim() == "许嵩" {
++            "Vae Xu"
++        } else {
++            artist.split("/").next().unwrap_or(artist)
++        }),
++        encode(title)
++    );
++    let res = std::process::Command::new(r"C:\Windows\System32\curl.exe")
++        .args([
++            "-q",
++            "--fail",
++            "--silent",
++            "--max-time",
++            "9",
++            "--max-filesize",
++            "2097152",
++            "-A",
++            "WinRustPersonalIsland/1.0",
++            &url,
++        ])
++        .creation_flags(0x08000000)
++        .output()
++        .ok()?;
++    if !res.status.success() {
++        return None;
++    }
++    let data: serde_json::Value = serde_json::from_slice(&res.stdout).ok()?;
++    data.as_array()?
++        .iter()
++        .filter_map(|v| {
++            let d = (v["duration"].as_f64()? - seconds).abs();
++            let l = v["syncedLyrics"].as_str()?;
++            (d <= 3.0
++                && matches_artist(artist, v["artistName"].as_str()?)
++                && v["trackName"]
++                    .as_str()?
++                    .trim()
++                    .eq_ignore_ascii_case(title.trim())
++                && !l.is_empty())
++            .then_some((d, l))
++        })
++        .min_by(|a, b| a.0.total_cmp(&b.0))
++        .map(|x| x.1.to_string())
++}
++fn load(artist: &str, title: &str, duration: u64, online: bool) -> Lines {
++    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
++        return vec![];
++    };
++    let root = base.join("YoloDesktop").join(r"WinRust\Island");
++    let name = format!("{} - {}.lrc", safe(artist), safe(title));
++    let cache = root.join("Cache").join(format!(
++        "{}-{}s.lrc",
++        name.trim_end_matches(".lrc"),
++        duration / 1000
++    ));
++    let mut dirs = vec![root.join("Lyrics")];
++    if let Ok(paths) = std::fs::read_to_string(root.join("folders.txt")) {
++        dirs.extend(
++            paths
++                .lines()
++                .map(str::trim)
++                .filter(|s| s.as_bytes().get(1) == Some(&b':') && !s.starts_with('\\'))
++                .take(12)
++                .map(PathBuf::from),
++        );
++    }
++    for dir in dirs {
++        for file in [&name, &format!("{} - {}.lrc", safe(title), safe(artist))] {
++            if let Some(l) = local(&dir.join(file)) {
++                return l;
++            }
++        }
++    }
++    if let Some(l) = local(&cache) {
++        return l;
++    }
++    if !online
++        || duration == 0
++        || artist.is_empty()
++        || title.is_empty()
++        || artist.len() + title.len() > 512
++    {
++        return vec![];
++    }
++    let Some(raw) = fetch(artist, title, duration as f64 / 1000.0) else {
++        return vec![];
++    };
++    let l = parse(&raw);
++    if !l.is_empty() {
++        let _ = std::fs::create_dir_all(root.join("Cache"));
++        if let Ok(mut f) = std::fs::File::create_new(cache) {
++            let _ = f.write_all(raw.as_bytes());
++        }
++    }
++    l
++}
++
++pub(super) fn current(m: &Media) -> Option<Cue> {
++    let t = &m.track;
++    if t.source == super::Source::Other || t.total == 0 || m.title.is_empty() {
++        return None;
++    }
++    let key = crate::key_of((&m.title, &m.artist, t.total / 1000));
++    let mut slot = ACTIVE.lock().ok()?;
++    if let Some(e) = slot.as_ref().filter(|e| e.key == key) {
++        if e.loading || !e.lines.is_empty() || e.checked.elapsed().as_secs() < 300 {
++            return at(&e.lines, t.position(m.playing));
++        }
++    }
++    *slot = Some(Entry {
++        key,
++        lines: vec![],
++        checked: Instant::now(),
++        loading: true,
++    });
++    let (artist, title, duration) = (m.artist.clone(), m.title.clone(), t.total);
++    std::thread::spawn(move || {
++        let lines = load(&artist, &title, duration, super::prefs().online);
++        if let Ok(mut g) = ACTIVE.lock()
++            && let Some(entry) = g.as_mut().filter(|e| e.key == key)
++        {
++            entry.lines = lines;
++            entry.loading = false;
++        }
++    });
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn timestamps_and_seeking() {
++        let lines = parse(
++            "[offset:100]\n[00:01.2][00:03.000]one\n[00:02.04]two\n[00:04.0]\n[99:99]invalid",
++        );
++        assert_eq!(at(&lines, 1099), None);
++        assert_eq!(
++            at(&lines, 1100).as_ref().map(|v| v.text.as_str()),
++            Some("one")
++        );
++        assert_eq!(
++            at(&lines, 2900).as_ref().map(|v| v.text.as_str()),
++            Some("one")
++        );
++        assert_eq!(
++            at(&lines, 1940).as_ref().map(|v| v.text.as_str()),
++            Some("two")
++        );
++        assert_eq!(at(&lines, 4000), None);
++        assert_eq!(stamp("8888888888888888888:00"), None);
++    }
++    #[test]
++    fn artist_aliases_do_not_relax_other_matches() {
++        assert!(matches_artist("许嵩", "Vae Xu"));
++        assert!(matches_artist("许嵩", "Xu, Song"));
++        assert!(!matches_artist("许嵩", "Various Artists"));
++        assert!(!matches_artist("Other", "Vae Xu"));
++    }
++    #[test]
++    fn local_paths_do_not_accept_separators() {
++        assert_eq!(safe("a/b:c\\d"), "abcd");
++    }
++}
+diff --git a/plugins/topbar/src/island/personal/mod.rs b/plugins/topbar/src/island/personal/mod.rs
+new file mode 100644
+index 0000000..bd5795a
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/mod.rs
+@@ -0,0 +1,200 @@
++//! Local-only island profile. Host seam: session snapshot, size policy and paint pass.
++use super::*;
++use crate::quick::Media;
++use std::sync::OnceLock;
++mod glass;
++mod lyrics;
++mod motion;
++pub(crate) mod netease;
++mod player;
++
++pub struct Prefs {
++    pub enabled: bool,
++    pub online: bool,
++    pub lyrics: bool,
++    pub hover_only: bool,
++    pub glass: bool,
++}
++pub fn prefs() -> &'static Prefs {
++    static CONFIG: OnceLock<Prefs> = OnceLock::new();
++    CONFIG.get_or_init(|| {
++        let file = std::env::var_os("LOCALAPPDATA")
++            .map(PathBuf::from)
++            .unwrap_or_default()
++            .join("YoloDesktop").join(r"WinRust\Island\profile.ini");
++        let text = std::fs::read_to_string(file).unwrap_or_default();
++        let on = |key: &str| {
++            text.lines()
++                .any(|s| s.trim().split_once('=') == Some((key, "1")))
++        };
++        Prefs {
++            enabled: on("enabled"),
++            online: on("lrclib"),
++            lyrics: on("lyrics"),
++            hover_only: on("hover_only"),
++            glass: on("glass"),
++        }
++    })
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Source {
++    Qq,
++    Netease,
++    #[default]
++    Other,
++}
++impl Source {
++    pub fn identify(id: &str) -> Self {
++        let lower = id.to_ascii_lowercase();
++        let name = lower.rsplit(['\\', '/']).next().unwrap_or("");
++        match name {
++            "qqmusic.exe" | "qqmusic" | "tencent.qqmusic" => Self::Qq,
++            "cloudmusic.exe" | "netease.cloudmusic" | "cloudmusic" | "neteasecloudmusic" => {
++                Self::Netease
++            }
++            _ if lower.starts_with("netease.cloudmusic_") && lower.contains('!') => Self::Netease,
++            _ if lower.starts_with("tencent.qqmusic_") && lower.contains('!') => Self::Qq,
++            _ => Self::Other,
++        }
++    }
++}
++#[derive(Clone, Default)]
++pub struct Track {
++    pub source: Source,
++    pub total: u64,
++    pub position: u64,
++    pub tick: u64,
++    pub stale: bool,
++}
++impl Track {
++    pub fn read(
++        s: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
++        playing: bool,
++    ) -> Self {
++        if !prefs().enabled {
++            return Self::default();
++        }
++        let source = s
++            .SourceAppUserModelId()
++            .map(|id| Source::identify(&id.to_string()))
++            .unwrap_or_default();
++        let mut t = Self {
++            source,
++            ..Default::default()
++        };
++        if let Ok(line) = s.GetTimelineProperties() {
++            let raw = line
++                .Position()
++                .map_or(0, |v| v.Duration.max(0) as u64 / 10000);
++            t.total = line
++                .EndTime()
++                .map_or(0, |v| v.Duration.max(0) as u64 / 10000);
++            let age = line
++                .LastUpdatedTime()
++                .ok()
++                .filter(|v| v.UniversalTime > 0)
++                .map_or(0, |last| {
++                    let utc = std::time::SystemTime::now()
++                        .duration_since(std::time::UNIX_EPOCH)
++                        .unwrap_or_default()
++                        .as_millis() as u64
++                        + 11644473600000;
++                    utc.saturating_sub(last.UniversalTime as u64 / 10000)
++                });
++            t.stale = !playing && source == Source::Other && age > 30000;
++            t.position = Self::estimate(raw, age, t.total, playing);
++            t.tick = now();
++        }
++        t
++    }
++    fn estimate(raw: u64, age: u64, total: u64, playing: bool) -> u64 {
++        if playing && age <= total.saturating_sub(raw).saturating_add(1500) {
++            raw.saturating_add(age).min(total)
++        } else {
++            raw.min(total)
++        }
++    }
++    fn position(&self, playing: bool) -> u64 {
++        self.position
++            .saturating_add(if playing && self.tick > 0 {
++                now().saturating_sub(self.tick)
++            } else {
++                0
++            })
++            .min(self.total)
++    }
++}
++// Exclusive games and presentations still own the screen. Maximized desktop apps
++// and borderless windows use the compact profile, including Codex in F11.
++pub unsafe fn context() -> (bool, bool) {
++    thread_local! {static LAST:Cell<(u64,bool,bool)>=const{Cell::new((0,false,false))};}
++    let (at, hide, focus) = LAST.get();
++    if now().saturating_sub(at) < 180 {
++        return (hide, focus);
++    }
++    let mut state = 0;
++    windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut state);
++    let fg = GetForegroundWindow();
++    let mut info: MONITORINFO = zeroed();
++    info.cbSize = size_of::<MONITORINFO>() as u32;
++    let mut rect: RECT = zeroed();
++    let foreground = !fg.is_null()
++        && fg != GetShellWindow()
++        && IsIconic(fg) == 0
++        && GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut info) != 0
++        && info.dwFlags & 1 != 0
++        && GetWindowRect(fg, &mut rect) != 0;
++    let m = info.rcMonitor;
++    let focus = foreground
++        && (IsZoomed(fg) != 0
++            || (rect.left <= m.left
++                && rect.top <= m.top
++                && rect.right >= m.right
++                && rect.bottom >= m.bottom));
++    let hide = matches!(state, 3 | 4);
++    LAST.set((now(), hide, focus));
++    (hide, focus)
++}
++
++pub fn size(normal: Size, focus: bool, hover: bool, always_hover: bool) -> Size {
++    if focus || always_hover {
++        if hover { Size::Expanded } else { Size::Compact }
++    } else {
++        normal
++    }
++}
++pub use glass::surface;
++pub(super) use player::paint;
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn player_ids_and_long_running_clock() {
++        assert_eq!(
++            Source::identify(r"C:\NetEase\CloudMusic\cloudmusic.exe"),
++            Source::Netease
++        );
++        assert_eq!(Source::identify("QQMusic.exe"), Source::Qq);
++        assert_eq!(
++            Source::identify("Microsoft.AutoGenerated.{xyz}"),
++            Source::Other
++        );
++        assert_eq!(Source::identify("web.cloudmusic.exe"), Source::Other);
++        assert_eq!(Track::estimate(1000, 65000, 200000, true), 66000);
++        assert_eq!(Track::estimate(1000, 65000, 200000, false), 1000);
++        assert_eq!(Track::estimate(35000, 99999999, 180000, true), 35000);
++    }
++    #[test]
++    fn fullscreen_is_hover_only_even_when_pinned_or_idle() {
++        for s in [Size::Expanded, Size::Slim, Size::Compact] {
++            assert_eq!(size(s, true, false, false), Size::Compact);
++            assert_eq!(size(s, true, true, false), Size::Expanded);
++            assert_eq!(size(s, false, false, false), s);
++            assert_eq!(size(s, false, false, true), Size::Compact);
++        }
++    }
++}
++fn dib(c: u32) -> u32 {
++    (c & 255) << 16 | (c & 0xff00) | (c >> 16 & 255)
++}
+diff --git a/plugins/topbar/src/island/personal/motion.rs b/plugins/topbar/src/island/personal/motion.rs
+new file mode 100644
+index 0000000..8ed3194
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/motion.rs
+@@ -0,0 +1,138 @@
++use super::*;
++
++fn scroll(age: u64, span: u64) -> f32 {
++    let hold = (span / 6).min(480);
++    glass::smooth(age.saturating_sub(hold) as f32 / span.saturating_sub(hold * 2).max(1) as f32)
++}
++pub(super) unsafe fn label(
++    dc: HDC,
++    s: &str,
++    mut r: RECT,
++    ink: u32,
++    dim: u32,
++    cue: Option<&lyrics::Cue>,
++    phase: f32,
++) {
++    let a = wide(s);
++    let flags = DT_SINGLELINE | DT_NOPREFIX;
++    let mut bounds: RECT = zeroed();
++    DrawTextW(dc, a.as_ptr(), -1, &mut bounds, flags | DT_CALCRECT);
++    let excess = bounds.right - (r.right - r.left);
++    let saved = SaveDC(dc);
++    if saved == 0 {
++        return;
++    }
++    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
++    let reveal = cue.map_or(1., |c| glass::smooth(c.age as f32 / 230.));
++    let shift = ((1. - reveal) * sc(7) as f32).round() as i32;
++    r.top += shift;
++    r.bottom += shift;
++    if excess > 0 {
++        let span = 1600 + excess as u64 * 1000 / sc(38).max(1) as u64;
++        let progress = cue.map_or_else(
++            || {
++                let t = (phase * 1000.) as u64 % (2 * span);
++                scroll(t.min(2 * span - t), span)
++            },
++            |c| scroll(c.age, c.span),
++        );
++        r.left -= (excess as f32 * progress).round() as i32;
++        r.right = r.left + bounds.right + 2;
++    }
++    SetTextColor(dc, mix(dim, ink, reveal));
++    DrawTextW(
++        dc,
++        a.as_ptr(),
++        -1,
++        &mut r,
++        flags | DT_VCENTER | if excess > 0 { DT_LEFT } else { DT_CENTER },
++    );
++    RestoreDC(dc, saved);
++}
++// These are playback indicators, independent of microphone and output samples.
++fn pattern(t: f32, k: f32) -> f32 {
++    let beat = std::f32::consts::TAU * (t % 24.) / 24.;
++    let values = [
++        0.50 + 0.32 * (beat * 25. - k * 1.35).sin() + 0.16 * (beat * 43. + k * 0.9).sin(),
++        0.22 + 0.70 * (0.5 + 0.5 * (beat * 20. - (k - 2.).abs() * 1.12).cos()).powi(2),
++        0.48 + 0.28 * (beat * (18. + k * 2.) + k * 1.63).sin() + 0.18 * (beat * 35. - k).cos(),
++        0.15 + 0.79 * (0.5 + 0.5 * (beat * 14. + k * 1.22).cos()).powi(3),
++    ];
++    let stage = (t % 24.) / 6.;
++    let i = stage as usize % 4;
++    let f = glass::smooth((stage.fract() - 0.74) / 0.26);
++    values[i] * (1. - f) + values[(i + 1) % 4] * f
++}
++fn jewel(t: f32, k: f32, light: bool) -> u32 {
++    let colors = if light {
++        [
++            rgb(13, 107, 196),
++            rgb(78, 81, 196),
++            rgb(144, 68, 171),
++            rgb(194, 64, 120),
++            rgb(176, 91, 46),
++            rgb(16, 128, 123),
++        ]
++    } else {
++        [
++            rgb(100, 194, 255),
++            rgb(158, 159, 255),
++            rgb(201, 153, 248),
++            rgb(253, 148, 191),
++            rgb(245, 190, 128),
++            rgb(92, 217, 197),
++        ]
++    };
++    let phase = ((t % 12.) * 0.5 + k * 0.48) % 6.;
++    let i = phase as usize;
++    mix(colors[i], colors[(i + 1) % 6], glass::smooth(phase.fract()))
++}
++#[test]
++fn playback_loops_and_varies() {
++    for k in 0..5 {
++        let k = k as f32;
++        assert_eq!(jewel(0., k, true), jewel(12., k, true));
++        assert!((pattern(23.999, k) - pattern(0., k)).abs() < 0.03);
++        for t in 0..240 {
++            assert!((0.0..=1.0).contains(&pattern(t as f32 / 10., k)));
++        }
++    }
++}
++pub(super) unsafe fn wave(dc: HDC, x: i32, y: i32, t: f32, c: u32, playing: bool) {
++    // Accelerate the visualizer only. Lyrics and marquee use real time.
++    let t = t * 1.5;
++    let unit = sc(20) as f32 / 20.;
++    let light = style().light();
++    for i in 0..5 {
++        if !playing && i != 1 && i != 3 {
++            continue;
++        }
++        let k = i as f32;
++        let a = pattern(t, k);
++        let c = if playing { jewel(t, k, light) } else { c };
++        let h = unit
++            * if playing {
++                3. + a * (15. - (k - 2.).abs() * 3.)
++            } else {
++                11.
++            };
++        let w = unit * if playing { 2.35 } else { 2.9 };
++        gp_rounded(
++            dc,
++            x as f32 + (2. + 4. * k) * unit - w / 2.,
++            y as f32 - h / 2.,
++            w,
++            h,
++            w,
++            false,
++            0xff000000 | dib(c),
++        );
++    }
++}
++#[test]
++fn scrolling_holds_both_edges_and_stays_bounded() {
++    assert_eq!(scroll(100, 4000), 0.);
++    assert_eq!(scroll(2000, 4000), 0.5);
++    assert_eq!(scroll(3800, 4000), 1.);
++    assert_eq!(scroll(1, 1), 1.);
++}
+diff --git a/plugins/topbar/src/island/personal/netease.rs b/plugins/topbar/src/island/personal/netease.rs
+new file mode 100644
+index 0000000..01ca53e
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/netease.rs
+@@ -0,0 +1,163 @@
++//! Fallback for the Windows NetEase client without an SMTC session.
++//! Only read the latest playback row, and only for a matching player window.
++use super::*;
++use std::ffi::{CString, c_char, c_void};
++use windows::{
++    Win32::Media::Audio::{AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2},
++    core::Interface,
++};
++
++#[link(name = "winsqlite3")]
++unsafe extern "C" {
++    fn sqlite3_open_v2(
++        path: *const c_char,
++        db: *mut *mut c_void,
++        flags: i32,
++        vfs: *const c_char,
++    ) -> i32;
++    fn sqlite3_close(db: *mut c_void) -> i32;
++    fn sqlite3_exec(
++        db: *mut c_void,
++        sql: *const c_char,
++        callback: unsafe extern "C" fn(*mut c_void, i32, *mut *mut c_char, *mut *mut c_char) -> i32,
++        data: *mut c_void,
++        err: *mut *mut c_char,
++    ) -> i32;
++}
++unsafe extern "C" fn row(
++    data: *mut c_void,
++    n: i32,
++    values: *mut *mut c_char,
++    _: *mut *mut c_char,
++) -> i32 {
++    if n == 2 && !(*values).is_null() && !(*values.add(1)).is_null() {
++        let stamp = std::ffi::CStr::from_ptr(*values)
++            .to_str()
++            .ok()
++            .and_then(|v| v.parse::<u64>().ok());
++        let json = std::ffi::CStr::from_ptr(*values.add(1)).to_bytes();
++        if let (Some(start), Ok(v)) = (stamp, serde_json::from_slice::<serde_json::Value>(json)) {
++            *data.cast::<Option<(u64, serde_json::Value)>>() = Some((start, v));
++        }
++    }
++    0
++}
++fn latest() -> Option<(u64, serde_json::Value)> {
++    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
++        .join(r"NetEase\CloudMusic\Library\webdb.dat");
++    let path = CString::new(path.to_str()?).ok()?;
++    let mut out: Option<(u64, serde_json::Value)> = None;
++    unsafe {
++        let mut db = null_mut();
++        if sqlite3_open_v2(path.as_ptr(), &mut db, 1, std::ptr::null()) == 0 {
++            sqlite3_exec(
++                db,
++                c"SELECT max(playtime),jsonStr FROM historyTracks".as_ptr(),
++                row,
++                (&raw mut out).cast(),
++                null_mut(),
++            );
++        }
++        if !db.is_null() {
++            sqlite3_close(db);
++        }
++    }
++    out
++}
++unsafe fn active(path: &str) -> Option<bool> {
++    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
++    let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
++    let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None).ok()?;
++    let list = mgr.GetSessionEnumerator().ok()?;
++    for i in 0..list.GetCount().ok()? {
++        let Ok(s) = list.GetSession(i) else { continue };
++        if s.GetState().ok() != Some(AudioSessionStateActive) {
++            continue;
++        }
++        let Ok(pid) = s
++            .cast::<IAudioSessionControl2>()
++            .and_then(|v| v.GetProcessId())
++        else {
++            continue;
++        };
++        let p = OpenProcess(0x1000, 0, pid);
++        if p.is_null() {
++            continue;
++        }
++        let mut buf = [0u16; 1024];
++        let mut len = 1024;
++        let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut len);
++        CloseHandle(p);
++        if ok != 0 && String::from_utf16_lossy(&buf[..len as usize]).to_lowercase() == path {
++            return Some(true);
++        }
++    }
++    Some(false)
++}
++pub fn snapshot() -> Option<(String, String, Track, bool)> {
++    static LAST: std::sync::Mutex<Option<(u64, Track, bool)>> = std::sync::Mutex::new(None);
++    let mut last = LAST.lock().ok()?;
++    let (caption, playing) = unsafe {
++        let h = FindWindowW(wide("OrpheusBrowserHost").as_ptr(), std::ptr::null());
++        if h.is_null() {
++            return None;
++        }
++        let path = exe_of(h);
++        if Source::identify(&path) != Source::Netease {
++            return None;
++        }
++        let mut b = [0u16; 1024];
++        let n = GetWindowTextW(h, b.as_mut_ptr(), 1024);
++        (
++            String::from_utf16_lossy(&b[..n.max(0) as usize]),
++            active(&path)?,
++        )
++    };
++    if !playing && last.is_none() {
++        return None;
++    }
++    let (start, v) = latest()?;
++    let title = v["name"].as_str()?;
++    let artist = v["artists"]
++        .as_array()?
++        .iter()
++        .filter_map(|x| x["name"].as_str())
++        .collect::<Vec<_>>()
++        .join("/");
++    if title.is_empty() || artist.is_empty() || !caption.starts_with(&format!("{title} - ")) {
++        return None;
++    }
++    let total = v["duration"].as_u64()?;
++    let utc = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .ok()?
++        .as_millis() as u64;
++    let key = key_of((start, title, &artist));
++    let position = match last.as_ref() {
++        Some((k, t, was)) if *k == key => t.position(*was),
++        _ if playing && utc.saturating_sub(start) < total => utc.saturating_sub(start),
++        _ => return None,
++    };
++    let track = Track {
++        source: Source::Netease,
++        position,
++        total,
++        tick: now(),
++        stale: false,
++    };
++    *last = Some((key, track.clone(), playing));
++    Some((title.to_owned(), artist, track, playing))
++}
++#[test]
++#[ignore]
++fn live_snapshot() {
++    unsafe {
++        let _ = windows::Win32::System::Com::CoInitializeEx(
++            None,
++            windows::Win32::System::Com::COINIT_MULTITHREADED,
++        );
++    }
++    let (_, _, t, p) = snapshot().expect("no matching active NetEase window");
++    eprintln!("playing={p}, position={}, duration={}", t.position, t.total);
++    assert!(p && t.position < t.total);
++}
+diff --git a/plugins/topbar/src/island/personal/player.rs b/plugins/topbar/src/island/personal/player.rs
+new file mode 100644
+index 0000000..768978e
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/player.rs
+@@ -0,0 +1,279 @@
++use super::*;
++
++unsafe fn badge(dc: HDC, m: &Media, x: i32, y: i32, d: i32, _fonts: &Fonts, accent: u32) {
++    let (key, file) = match m.track.source {
++        Source::Qq => (
++            "qqmusic.exe",
++            r"C:\Program Files (x86)\Tencent\QQMusic\QQMusic.exe",
++        ),
++        Source::Netease => (
++            "cloudmusic.exe",
++            r"C:\Program Files\NetEase\CloudMusic\cloudmusic.exe",
++        ),
++        _ => ("", ""),
++    };
++    if !key.is_empty() {
++        thread_local! {static ICONS:Cell<[Option<HICON>;2]>=const{Cell::new([None,None])};}
++        let i = (m.track.source == Source::Qq) as usize;
++        let mut icons = ICONS.get();
++        let icon = *icons[i].get_or_insert_with(|| item_icon(file, sc(36)));
++        ICONS.set(icons);
++        if !icon.is_null() && DrawIconEx(dc, x, y, icon, d, d, 0, null_mut(), DI_NORMAL) != 0 {
++            return;
++        }
++        if TAPPS.with_borrow(|apps| {
++            apps.iter()
++                .find(|a| a.key.eq_ignore_ascii_case(key) && !a.icon.is_null())
++                .is_some_and(|a| DrawIconEx(dc, x, y, a.icon, d, d, 0, null_mut(), DI_NORMAL) != 0)
++        }) {
++            return;
++        }
++    }
++    for (f, c) in [
++        (1., accent),
++        (0.77, pal().bg),
++        (0.37, accent),
++        (0.13, pal().bg),
++    ] {
++        let size = d as f32 * f;
++        let pad = (d as f32 - size) / 2.;
++        gp_rounded(
++            dc,
++            x as f32 + pad,
++            y as f32 + pad,
++            size,
++            size,
++            size,
++            false,
++            0xff000000 | dib(c),
++        );
++    }
++}
++
++fn mmss(ms: u64) -> String {
++    format!("{}:{:02}", ms / 60000, ms / 1000 % 60)
++}
++
++// The small and large arrangements fade through the same surface as the spring moves.
++// Drawing and hit testing share the host's media_buttons geometry.
++pub(in crate::custom_island) unsafe fn paint(
++    dc: HDC,
++    w: i32,
++    h: i32,
++    m: &Media,
++    fonts: &Fonts,
++    phase: f32,
++    hot: i32,
++    px: &mut [u32],
++    surface: &[u32],
++) {
++    let progress = ((h - sc(36)) as f32 / sc(116) as f32).clamp(0., 1.);
++    let large = progress > 0.42;
++    let opacity = if large {
++        glass::smooth((progress - 0.42) / 0.50)
++    } else {
++        1. - glass::smooth(progress / 0.42)
++    };
++    let dark = !style().light();
++    let (ink, dim, accent) = if dark {
++        (rgb(250, 251, 255), rgb(192, 204, 222), rgb(120, 200, 255))
++    } else {
++        (rgb(17, 29, 49), rgb(65, 83, 108), rgb(10, 94, 198))
++    };
++    let track = &m.track;
++    let line = if prefs().lyrics {
++        lyrics::current(m)
++    } else {
++        None
++    };
++    let mid = h / 2;
++    let title = if m.title.is_empty() { "♫" } else { &m.title };
++    let rect = |x: i32, y: i32, r: i32, b: i32| RECT {
++        left: sc(x),
++        top: sc(y),
++        right: w - sc(r),
++        bottom: sc(b),
++    };
++    if !large {
++        badge(dc, m, sc(11), mid - sc(10), sc(20), fonts, accent);
++        SelectObject(dc, fonts.semi);
++        motion::label(
++            dc,
++            line.as_ref().map_or(title, |l| l.text.as_str()),
++            RECT {
++                left: sc(39),
++                right: w - sc(39),
++                top: 0,
++                bottom: h,
++            },
++            ink,
++            dim,
++            line.as_ref(),
++            phase,
++        );
++        motion::wave(dc, w - sc(31), mid, phase, accent, m.playing);
++    } else {
++        let shift = sc(8) - ((1. - progress) * sc(8) as f32) as i32;
++        // Balance visible ink, not the empty box formerly occupied by a 40-DIP control.
++        let label_only = m.session.is_none();
++        let top = sc(if label_only { 7 } else { 10 }) + shift;
++        let (line_y, rail_y) = if label_only { (75, 101) } else { (70, 86) };
++        badge(dc, m, sc(21), top, sc(36), fonts, accent);
++        SelectObject(dc, fonts.title);
++        text(
++            dc,
++            title,
++            RECT {
++                left: sc(68),
++                right: w - sc(55),
++                top: top - sc(2),
++                bottom: top + sc(19),
++            },
++            ink,
++            DT_LEFT,
++        );
++        SelectObject(dc, fonts.small);
++        text(
++            dc,
++            &m.artist,
++            RECT {
++                left: sc(68),
++                right: w - sc(55),
++                top: top + sc(19),
++                bottom: top + sc(37),
++            },
++            dim,
++            DT_LEFT,
++        );
++        if m.playing {
++            motion::wave(dc, w - sc(41), top + sc(18), phase, accent, true)
++        }
++        let pos = track.position(m.playing);
++        if let Some(lyric) = line {
++            SelectObject(dc, fonts.semi);
++            motion::label(
++                dc,
++                &lyric.text,
++                rect(20, line_y - 13, 20, line_y + 13),
++                ink,
++                dim,
++                Some(&lyric),
++                phase,
++            );
++        } else {
++            SelectObject(dc, fonts.small);
++            let source = if label_only {
++                "暂无同步歌词"
++            } else {
++                match track.source {
++                    Source::Qq => "QQ 音乐",
++                    Source::Netease => "网易云音乐",
++                    _ => "媒体播放",
++                }
++            };
++            text(
++                dc,
++                source,
++                rect(20, line_y - 13, 20, line_y + 13),
++                dim,
++                DT_CENTER,
++            );
++        }
++        if track.total > 0 {
++            let rail = rect(24, rail_y, 24, rail_y + 3);
++            round_fill(dc, rail, mix(ink, pal().bg, 0.83), sc(3) as f32);
++            let len = ((rail.right - rail.left) as f64 * pos as f64 / track.total as f64) as i32;
++            if len > 0 {
++                round_fill(
++                    dc,
++                    RECT {
++                        right: rail.left + len,
++                        ..rail
++                    },
++                    accent,
++                    sc(3).min(len) as f32,
++                )
++            }
++        }
++        if h >= sc(148) {
++            let cy = h - sc(if label_only { 22 } else { 38 });
++            SelectObject(dc, fonts.small);
++            if track.total > 0 {
++                text(
++                    dc,
++                    &mmss(pos),
++                    RECT {
++                        left: sc(24),
++                        top: cy - sc(11),
++                        right: w / 2 - sc(76),
++                        bottom: cy + sc(11),
++                    },
++                    dim,
++                    DT_LEFT,
++                );
++                text(
++                    dc,
++                    &mmss(track.total),
++                    RECT {
++                        left: w / 2 + sc(76),
++                        top: cy - sc(11),
++                        right: w - sc(24),
++                        bottom: cy + sc(11),
++                    },
++                    dim,
++                    DT_RIGHT,
++                );
++            }
++            if m.session.is_none() {
++                text(
++                    dc,
++                    "网易云音乐",
++                    RECT {
++                        left: sc(80),
++                        right: w - sc(80),
++                        top: cy - sc(11),
++                        bottom: cy + sc(11),
++                    },
++                    dim,
++                    DT_CENTER,
++                );
++            } else {
++                SelectObject(dc, fonts.glyph);
++                for (i, r) in media_buttons(w, h).into_iter().enumerate() {
++                    let hovered = hot == i as i32;
++                    if i == 1 || hovered {
++                        round_fill(
++                            dc,
++                            r,
++                            if i == 1 {
++                                mix(ink, accent, if hovered { 0.62 } else { 0. })
++                            } else {
++                                mix(pal().bg, ink, 0.12)
++                            },
++                            (r.bottom - r.top) as f32,
++                        );
++                    }
++                    let symbol = match i {
++                        0 => "\u{E892}",
++                        2 => "\u{E893}",
++                        _ if m.playing => "\u{E769}",
++                        _ => "\u{E768}",
++                    };
++                    text(
++                        dc,
++                        symbol,
++                        r,
++                        if i == 1 { pal().bg } else { ink },
++                        DT_CENTER,
++                    );
++                }
++            }
++        }
++    }
++    GdiFlush();
++    if opacity < 1. {
++        for (p, &bg) in px.iter_mut().zip(surface) {
++            *p = glass::blend(bg, *p, opacity);
++        }
++    }
++}
+diff --git a/plugins/topbar/src/quick.rs b/plugins/topbar/src/quick.rs
+index 2c86c2443181fd08f1cc1bfc8b6e2d94320b1577..ddccf03f16ef0b9fa11470d3c8c83a41c2f1f213 100644
+GIT binary patch
+delta 1114
+zcma)6L2J}N7^QS6WkEr-pdMtFLYP1Zy$E({w1s-8u-($sbC_;sw?ikBkeRewHevCu
+zryM-{1ByzH_3XimKfr^3!Jpul*{lnts~re|%=^B1-+OOz`EBXy$I|D6)%*RFYDNfG
+zg36GPBo?ANT79>%nPkUEr?h`c&~*$;RV=9><fz_v+6WfFvBBBZuV=qkUS*0ct{W#Q
+z8z{$*v$W5OEz^Jxkok&jmq~goSct~u+uqu`q?(^G+oM9beGy9rhyj-&&Q*@arnY>z
+zjmw?wj&<gFzNR`;gd7NZ!R634fSTcKSyp*x@9~hUAU+LXXq@vfpHcxGLMAmITwsfb
+zu8sqxQ)q&1yW`CuJ$=H`dE3H9<CN(vmB^1Hh8wzDg*mvWzQ6p~@>52`KrzAknuS;~
+zrFbl%>sGsHx98HKfkfA#(;9+$iH4fz{<QXmU0&^U%P+g@D^o!AbN78~^HzotQlEh>
+z<)EYy$tj0>UnjTs%#lnps%G8^rcso^<3$V2v@Fz#T&e=F9vlSu705L;V3ebgn@px;
+z5FkgcnZ#8lAq%w!WPP;J9c!)yb7-o$(vB&2X5-mj!<P^xX`)VIjpq(R7hEGJ;55qf
+z|Iut%0`T7~As2tM7eRU;8(kK1I;Key@Q@(iWQ!2V&an+%?8l0r4F^V&=1nz0=aBj!
+zQuTh58nO>pz*#(O0imj+UQ|zBe^@R*9j-lHpn8-?Zqu~3Lz=5)H(@TS%dX$L@%PX=
+OytjPg#-le6?*0K}26{UH
+
+delta 88
+zcmdmeo^kCl#ti`+EJdk_DVviydJHyeTE1u7+~qijWwMBU<m8)f0_?@bnfZAdnw#Id
+l^|DOf=DmBfqu(Uv$*UzfH|qsCu|TvohY2!6Sj!_t_y7(|AzT0e
+

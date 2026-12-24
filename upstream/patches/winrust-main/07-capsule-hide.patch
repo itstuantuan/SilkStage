@@ -1,0 +1,72 @@
+diff --git a/plugins/topbar/src/fullscreen.rs b/plugins/topbar/src/fullscreen.rs
+index 194c774..4b0289a 100644
+--- a/plugins/topbar/src/fullscreen.rs
++++ b/plugins/topbar/src/fullscreen.rs
+@@ -208,6 +208,43 @@ pub(crate) unsafe fn front_covers(bar_wnd: HWND, bar: [i32; 4]) -> bool {
+     in_the_way(&String::from_utf16_lossy(&cls[..n]), IsZoomed(fg) != 0, [r.left, r.top, r.right, r.bottom], bar)
+ }
+ 
++// A floating foreground window can leave a maximized browser exposed below it.
++// Sample above the resting capsule, even while sliding, so hiding the dock
++// cannot change its own hit test. No polling of the full window list.
++unsafe fn exposed_maximized(bar: [i32; 4]) -> bool {
++    let x = (bar[0] + bar[2]) / 2;
++    let probe = WindowFromPoint(POINT { x, y: bar[1] - 1 });
++    if probe.is_null() { return false; }
++    let w = GetAncestor(probe, GA_ROOT);
++    if w.is_null() || IsZoomed(w) == 0 || IsIconic(w) != 0 || IsWindowVisible(w) == 0 { return false; }
++    let mut r: RECT = zeroed();
++    if GetWindowRect(w, &mut r) == 0 || r.bottom <= bar[1] { return false; }
++    let mut cls = [0u16; 64];
++    let n = GetClassNameW(w, cls.as_mut_ptr(), 64).max(0) as usize;
++    in_the_way(&String::from_utf16_lossy(&cls[..n]), true, [r.left, r.top, r.right, r.bottom], bar)
++}
++
++// The entire bottom pixel still reveals the dock. Blank space beside it
++// must not pin it open when the pointer leaves the actual capsule.
++fn capsule_over(x: i32, y: i32, sh: i32, bar: [i32; 4], shown: bool) -> bool {
++    y == sh - 1 || (shown && x >= bar[0] && x < bar[2] && y >= bar[1] && y < bar[3])
++}
++
++#[cfg(test)]
++mod capsule_hide {
++    use super::*;
++    #[test]
++    fn hit_area_and_reveal() {
++        let b = [1008, 2052, 2832, 2148];
++        assert!(!capsule_over(500, 2098, 2160, b, true));
++        assert!(!capsule_over(2832, 2098, 2160, b, true));
++        assert!(!capsule_over(2373, 2098, 2160, b, false));
++        assert!(capsule_over(2373, 2098, 2160, b, true));
++        assert!(capsule_over(500, 2159, 2160, b, false));
++        assert!(!capsule_over(2373, 2150, 2160, b, true));
++    }
++}
++
+ /// Where the shown primary bar is.
+ pub(super) unsafe fn bar_area() -> [i32; 4] {
+     if vert() {
+@@ -237,7 +274,10 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
+     let sh = GetSystemMetrics(SM_CYSCREEN);
+     let sw = GetSystemMetrics(SM_CXSCREEN);
+     let on_primary = pt.x >= 0 && pt.x < sw && pt.y >= 0 && pt.y < sh;
+-    let over = (on_primary && if vert() {
++    let capsule = dock_glass::selected() && !vert() && !at_top();
++    let over = (on_primary && if capsule {
++        capsule_over(pt.x, pt.y, sh, bar_area(), BAR_P.get() > 0.0)
++    } else if vert() {
+         if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
+     } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) }) || shelf::under(pt);
+     if mac_dock() {
+@@ -246,7 +286,10 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
+     let mac_cov = mac_dock() && mac::covered(hwnd);
+     let hides = mac_cov || match i18n::style::autohide_mode() {
+         i18n::style::AutoHide::Always => true,
+-        i18n::style::AutoHide::Smart => !fly::any_open() && front_covers(hwnd, bar_area()),
++        i18n::style::AutoHide::Smart => {
++            let bar = bar_area();
++            !fly::any_open() && (front_covers(hwnd, bar) || (capsule && exposed_maximized(bar)))
++        }
+         i18n::style::AutoHide::Off => dock_covered(),
+     };
+     if fs || !hides || fly::any_open() || over || tray_in_use() {

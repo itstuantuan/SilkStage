@@ -1,0 +1,28 @@
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index 1161ae4..42b393e 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -63,6 +63,7 @@ use windows_sys::Win32::{
+     },
+     NetworkManagement::WiFi::*,
+     System::{
++        Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS},
+         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+         SystemInformation::{GetLocalTime, GetTickCount64},
+@@ -2085,10 +2086,14 @@ fn refresh_status() {
+         }
+     }
+     unsafe {
++        if n % 4 == 0 && ensure_personal_players() {
++            let bar = BAR.load(Relaxed) as HWND;
++            if !bar.is_null() { repaint_if_changed(bar, false); }
++        }
+         // icons of apps that died without NIM_DELETE
+         TAPPS.with_borrow_mut(|t| {
+             t.retain(|x| {
+-                let alive = IsWindow(x.hwnd) != 0;
++                let alive = if x.hwnd.is_null() { player_key(x.uid).is_some_and(|key| player_path(key).is_some()) } else { IsWindow(x.hwnd) != 0 };
+                 if !alive {
+                     DestroyIcon(x.icon);
+                 }

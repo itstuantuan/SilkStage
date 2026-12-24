@@ -1,0 +1,819 @@
+diff --git a/plugins/topbar/src/island.rs b/plugins/topbar/src/island.rs
+index 268de01..e59634d 100644
+--- a/plugins/topbar/src/island.rs
++++ b/plugins/topbar/src/island.rs
+@@ -77,7 +77,7 @@ fn slim_allowed() -> bool {
+     crate::opt(Opt::IslandSlim) != 0
+ }
+ fn media() -> Option<crate::quick::Media> {
+-    crate::quick::MEDIA.lock().ok().and_then(|m| m.clone())
++    crate::quick::MEDIA.lock().ok().and_then(|m| m.clone()).filter(|m| !personal::prefs().enabled || !m.track.stale)
+ }
+ fn now() -> u64 {
+     unsafe { GetTickCount64() }
+@@ -297,7 +297,7 @@ unsafe fn step() -> bool {
+             s.alpha = ta;
+         }
+         if playing {
+-            s.phase += dt;
++            s.phase = (s.phase + dt) % 3600.;
+         }
+         let settled = (s.w - tw).abs() < 0.3 && (s.h - th).abs() < 0.3 && s.vw.abs() < 1.0 && s.vh.abs() < 1.0 && s.alpha == ta;
+         if settled {
+@@ -602,13 +602,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+                 c
+             });
+             let moving = step() || changed;
+-            // full frame rate only while the shape moves; the equalizer alone gets 20 fps; at rest once a second
++            // full frame rate only while the shape moves; the stock equalizer alone gets 20 fps; at rest once a second
+             let (hover, alpha) = ST.with_borrow(|s| (s.hover, s.alpha));
+             let shape_moves = ST.with_borrow(|s| s.vw.abs() > 1.0 || s.vh.abs() > 1.0 || (s.alpha > 0.0 && s.alpha < 1.0));
+             let ms = if shape_moves || changed {
+                 FRAME_MS
+             } else if moving {
+-                50 // only the equalizer moves
++                if personal::prefs().enabled { FRAME_MS } else { 50 }
+             } else if hover {
+                 FRAME_MS * 4 // watching the pointer over the buttons
+             } else {
+@@ -643,7 +643,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+         WM_LBUTTONDOWN => {
+             let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16 & 0xFFFF) as i16 as i32);
+             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
+-            let button = (controls_visible(hh) && media().is_some()).then(|| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).flatten();
++            let button = (controls_visible(hh) && media().is_some_and(|m|m.session.is_some())).then(|| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).flatten();
+             match button {
+                 Some(i) => crate::quick::media(i as u8),
+                 None => ST.with_borrow_mut(|s| {
+diff --git a/plugins/topbar/src/island/personal/lyrics.rs b/plugins/topbar/src/island/personal/lyrics.rs
+index 419939b..fc70df1 100644
+--- a/plugins/topbar/src/island/personal/lyrics.rs
++++ b/plugins/topbar/src/island/personal/lyrics.rs
+@@ -1,4 +1,4 @@
+-//! Only QQ Music sessions may request remote lyrics. All I/O stays off the window thread.
++//! Only QQ Music and NetEase sessions may request remote lyrics. All I/O stays off the window thread.
+ use super::Media;
+ use std::{
+     io::{Read, Write},
+@@ -53,10 +53,20 @@ fn parse(lrc: &str) -> Lines {
+     out.dedup_by_key(|x| x.0);
+     out
+ }
+-fn at(lines: &Lines, ms: u64) -> Option<String> {
++#[derive(Debug, PartialEq)]
++pub(super) struct Cue {
++    pub text: String,
++    pub age: u64,
++    pub span: u64,
++}
++fn at(lines: &Lines, ms: u64) -> Option<Cue> {
+     let i = lines.partition_point(|v| v.0 <= ms).checked_sub(1)?;
+     let (t, line) = &lines[i];
+-    (!line.is_empty() && ms - *t < 16000).then(|| line.clone())
++    (!line.is_empty() && ms - *t < 16000).then(|| Cue {
++        text: line.clone(),
++        age: ms - *t,
++        span: lines.get(i + 1).map_or(5500, |next| next.0 - *t).min(16000),
++    })
+ }
+ fn safe(s: &str) -> String {
+     s.chars()
+@@ -85,11 +95,21 @@ fn encode(s: &str) -> String {
+         })
+         .collect()
+ }
++fn matches_artist(a: &str, b: &str) -> bool {
++    let norm = |v: &str| {
++        v.replace(" & ", ",")
++            .replace("/", ",")
++            .split(",")
++            .map(|s| s.trim().to_lowercase())
++            .collect::<Vec<_>>()
++    };
++    norm(a) == norm(b)
++}
+ fn fetch(artist: &str, title: &str, seconds: f64) -> Option<String> {
+     use std::os::windows::process::CommandExt;
+     let url = format!(
+         "https://lrclib.net/api/search?artist_name={}&track_name={}",
+-        encode(artist),
++        encode(artist.split("/").next().unwrap_or(artist)),
+         encode(title)
+     );
+     let res = std::process::Command::new(r"C:\Windows\System32\curl.exe")
+@@ -118,10 +138,7 @@ fn fetch(artist: &str, title: &str, seconds: f64) -> Option<String> {
+             let d = (v["duration"].as_f64()? - seconds).abs();
+             let l = v["syncedLyrics"].as_str()?;
+             (d <= 3.0
+-                && v["artistName"]
+-                    .as_str()?
+-                    .trim()
+-                    .eq_ignore_ascii_case(artist.trim())
++                && matches_artist(artist, v["artistName"].as_str()?)
+                 && v["trackName"]
+                     .as_str()?
+                     .trim()
+@@ -185,9 +202,9 @@ fn load(artist: &str, title: &str, duration: u64, online: bool) -> Lines {
+     l
+ }
+ 
+-pub(super) fn current(m: &Media) -> Option<String> {
++pub(super) fn current(m: &Media) -> Option<Cue> {
+     let t = &m.track;
+-    if !t.qq || t.total == 0 || m.title.is_empty() {
++    if t.source == super::Source::Other || t.total == 0 || m.title.is_empty() {
+         return None;
+     }
+     let key = crate::key_of((&m.title, &m.artist, t.total / 1000));
+@@ -225,9 +242,18 @@ mod tests {
+             "[offset:100]\n[00:01.2][00:03.000]one\n[00:02.04]two\n[00:04.0]\n[99:99]invalid",
+         );
+         assert_eq!(at(&lines, 1099), None);
+-        assert_eq!(at(&lines, 1100).as_deref(), Some("one"));
+-        assert_eq!(at(&lines, 2900).as_deref(), Some("one"));
+-        assert_eq!(at(&lines, 1940).as_deref(), Some("two"));
++        assert_eq!(
++            at(&lines, 1100).as_ref().map(|v| v.text.as_str()),
++            Some("one")
++        );
++        assert_eq!(
++            at(&lines, 2900).as_ref().map(|v| v.text.as_str()),
++            Some("one")
++        );
++        assert_eq!(
++            at(&lines, 1940).as_ref().map(|v| v.text.as_str()),
++            Some("two")
++        );
+         assert_eq!(at(&lines, 4000), None);
+         assert_eq!(stamp("8888888888888888888:00"), None);
+     }
+diff --git a/plugins/topbar/src/island/personal/mod.rs b/plugins/topbar/src/island/personal/mod.rs
+index 47154b5..830c46b 100644
+--- a/plugins/topbar/src/island/personal/mod.rs
++++ b/plugins/topbar/src/island/personal/mod.rs
+@@ -4,6 +4,8 @@ use crate::quick::Media;
+ use std::sync::OnceLock;
+ mod glass;
+ mod lyrics;
++mod motion;
++pub(crate) mod netease;
+ mod player;
+ 
+ pub struct Prefs {
+@@ -35,12 +37,35 @@ pub fn prefs() -> &'static Prefs {
+     })
+ }
+ 
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Source {
++    Qq,
++    Netease,
++    #[default]
++    Other,
++}
++impl Source {
++    pub fn identify(id: &str) -> Self {
++        let lower = id.to_ascii_lowercase();
++        let name = lower.rsplit(['\\', '/']).next().unwrap_or("");
++        match name {
++            "qqmusic.exe" | "qqmusic" | "tencent.qqmusic" => Self::Qq,
++            "cloudmusic.exe" | "netease.cloudmusic" | "cloudmusic" | "neteasecloudmusic" => {
++                Self::Netease
++            }
++            _ if lower.starts_with("netease.cloudmusic_") && lower.contains('!') => Self::Netease,
++            _ if lower.starts_with("tencent.qqmusic_") && lower.contains('!') => Self::Qq,
++            _ => Self::Other,
++        }
++    }
++}
+ #[derive(Clone, Default)]
+ pub struct Track {
+-    pub qq: bool,
++    pub source: Source,
+     pub total: u64,
+-    position: u64,
+-    tick: u64,
++    pub position: u64,
++    pub tick: u64,
++    pub stale: bool,
+ }
+ impl Track {
+     pub fn read(
+@@ -50,38 +75,49 @@ impl Track {
+         if !prefs().enabled {
+             return Self::default();
+         }
+-        let qq = s
++        let source = s
+             .SourceAppUserModelId()
+-            .is_ok_and(|id| id.to_string().eq_ignore_ascii_case("QQMusic.exe"));
++            .map(|id| Source::identify(&id.to_string()))
++            .unwrap_or_default();
+         let mut t = Self {
+-            qq,
++            source,
+             ..Default::default()
+         };
+         if let Ok(line) = s.GetTimelineProperties() {
+-            t.position = line
++            let raw = line
+                 .Position()
+                 .map_or(0, |v| v.Duration.max(0) as u64 / 10000);
+             t.total = line
+                 .EndTime()
+                 .map_or(0, |v| v.Duration.max(0) as u64 / 10000);
+-            if playing && let Ok(last) = line.LastUpdatedTime() {
+-                let utc = std::time::SystemTime::now()
+-                    .duration_since(std::time::UNIX_EPOCH)
+-                    .unwrap_or_default()
+-                    .as_millis() as u64
+-                    + 11644473600000;
+-                let age = utc.saturating_sub(last.UniversalTime.max(0) as u64 / 10000);
+-                if age < 60000 {
+-                    t.position = t.position.saturating_add(age)
+-                }
+-            }
++            let age = line
++                .LastUpdatedTime()
++                .ok()
++                .filter(|v| v.UniversalTime > 0)
++                .map_or(0, |last| {
++                    let utc = std::time::SystemTime::now()
++                        .duration_since(std::time::UNIX_EPOCH)
++                        .unwrap_or_default()
++                        .as_millis() as u64
++                        + 11644473600000;
++                    utc.saturating_sub(last.UniversalTime as u64 / 10000)
++                });
++            t.stale = !playing && source == Source::Other && age > 30000;
++            t.position = Self::estimate(raw, age, t.total, playing);
+             t.tick = now();
+         }
+         t
+     }
++    fn estimate(raw: u64, age: u64, total: u64, playing: bool) -> u64 {
++        if playing && age <= total.saturating_sub(raw).saturating_add(1500) {
++            raw.saturating_add(age).min(total)
++        } else {
++            raw.min(total)
++        }
++    }
+     fn position(&self, playing: bool) -> u64 {
+         self.position
+-            .saturating_add(if playing {
++            .saturating_add(if playing && self.tick > 0 {
+                 now().saturating_sub(self.tick)
+             } else {
+                 0
+@@ -89,7 +125,6 @@ impl Track {
+             .min(self.total)
+     }
+ }
+-
+ // Exclusive games and presentations still own the screen. Maximized desktop apps
+ // and borderless windows use the compact profile, including Codex in F11.
+ pub unsafe fn context() -> (bool, bool) {
+@@ -135,6 +170,22 @@ pub(super) use player::paint;
+ mod tests {
+     use super::*;
+     #[test]
++    fn player_ids_and_long_running_clock() {
++        assert_eq!(
++            Source::identify(r"C:\NetEase\CloudMusic\cloudmusic.exe"),
++            Source::Netease
++        );
++        assert_eq!(Source::identify("QQMusic.exe"), Source::Qq);
++        assert_eq!(
++            Source::identify("Microsoft.AutoGenerated.{xyz}"),
++            Source::Other
++        );
++        assert_eq!(Source::identify("web.cloudmusic.exe"), Source::Other);
++        assert_eq!(Track::estimate(1000, 65000, 200000, true), 66000);
++        assert_eq!(Track::estimate(1000, 65000, 200000, false), 1000);
++        assert_eq!(Track::estimate(35000, 99999999, 180000, true), 35000);
++    }
++    #[test]
+     fn fullscreen_is_hover_only_even_when_pinned_or_idle() {
+         for s in [Size::Expanded, Size::Slim, Size::Compact] {
+             assert_eq!(size(s, true, false, false), Size::Compact);
+@@ -144,3 +195,6 @@ mod tests {
+         }
+     }
+ }
++fn dib(c: u32) -> u32 {
++    (c & 255) << 16 | (c & 0xff00) | (c >> 16 & 255)
++}
+diff --git a/plugins/topbar/src/island/personal/motion.rs b/plugins/topbar/src/island/personal/motion.rs
+new file mode 100644
+index 0000000..65c1b9e
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/motion.rs
+@@ -0,0 +1,85 @@
++use super::*;
++
++fn scroll(age: u64, span: u64) -> f32 {
++    let hold = (span / 6).min(480);
++    glass::smooth(age.saturating_sub(hold) as f32 / span.saturating_sub(hold * 2).max(1) as f32)
++}
++pub(super) unsafe fn label(
++    dc: HDC,
++    s: &str,
++    mut r: RECT,
++    ink: u32,
++    dim: u32,
++    cue: Option<&lyrics::Cue>,
++    phase: f32,
++) {
++    let a = wide(s);
++    let flags = DT_SINGLELINE | DT_NOPREFIX;
++    let mut bounds: RECT = zeroed();
++    DrawTextW(dc, a.as_ptr(), -1, &mut bounds, flags | DT_CALCRECT);
++    let excess = bounds.right - (r.right - r.left);
++    let saved = SaveDC(dc);
++    if saved == 0 {
++        return;
++    }
++    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
++    let reveal = cue.map_or(1., |c| glass::smooth(c.age as f32 / 230.));
++    let shift = ((1. - reveal) * sc(7) as f32).round() as i32;
++    r.top += shift;
++    r.bottom += shift;
++    if excess > 0 {
++        let span = 1600 + excess as u64 * 1000 / sc(38).max(1) as u64;
++        let progress = cue.map_or_else(
++            || {
++                let t = (phase * 1000.) as u64 % (2 * span);
++                scroll(t.min(2 * span - t), span)
++            },
++            |c| scroll(c.age, c.span),
++        );
++        r.left -= (excess as f32 * progress).round() as i32;
++        r.right = r.left + bounds.right + 2;
++    }
++    SetTextColor(dc, mix(dim, ink, reveal));
++    DrawTextW(
++        dc,
++        a.as_ptr(),
++        -1,
++        &mut r,
++        flags | DT_VCENTER | if excess > 0 { DT_LEFT } else { DT_CENTER },
++    );
++    RestoreDC(dc, saved);
++}
++pub(super) unsafe fn wave(dc: HDC, x: i32, y: i32, t: f32, c: u32, playing: bool) {
++    let unit = sc(20) as f32 / 20.;
++    for i in 0..5 {
++        if !playing && i != 1 && i != 3 {
++            continue;
++        }
++        let k = i as f32;
++        let a = (t * 7.3 - k * 1.23).sin() * 0.31 + (t * 11.2 + k * 0.8).sin() * 0.17 + 0.5;
++        let h = unit
++            * if playing {
++                3. + a * (15. - (k - 2.).abs() * 3.)
++            } else {
++                11.
++            };
++        let w = unit * if playing { 2.35 } else { 2.9 };
++        gp_rounded(
++            dc,
++            x as f32 + (2. + 4. * k) * unit - w / 2.,
++            y as f32 - h / 2.,
++            w,
++            h,
++            w,
++            false,
++            0xff000000 | dib(c),
++        );
++    }
++}
++#[test]
++fn scrolling_holds_both_edges_and_stays_bounded() {
++    assert_eq!(scroll(100, 4000), 0.);
++    assert_eq!(scroll(2000, 4000), 0.5);
++    assert_eq!(scroll(3800, 4000), 1.);
++    assert_eq!(scroll(1, 1), 1.);
++}
+diff --git a/plugins/topbar/src/island/personal/netease.rs b/plugins/topbar/src/island/personal/netease.rs
+new file mode 100644
+index 0000000..01ca53e
+--- /dev/null
++++ b/plugins/topbar/src/island/personal/netease.rs
+@@ -0,0 +1,163 @@
++//! Fallback for the Windows NetEase client without an SMTC session.
++//! Only read the latest playback row, and only for a matching player window.
++use super::*;
++use std::ffi::{CString, c_char, c_void};
++use windows::{
++    Win32::Media::Audio::{AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2},
++    core::Interface,
++};
++
++#[link(name = "winsqlite3")]
++unsafe extern "C" {
++    fn sqlite3_open_v2(
++        path: *const c_char,
++        db: *mut *mut c_void,
++        flags: i32,
++        vfs: *const c_char,
++    ) -> i32;
++    fn sqlite3_close(db: *mut c_void) -> i32;
++    fn sqlite3_exec(
++        db: *mut c_void,
++        sql: *const c_char,
++        callback: unsafe extern "C" fn(*mut c_void, i32, *mut *mut c_char, *mut *mut c_char) -> i32,
++        data: *mut c_void,
++        err: *mut *mut c_char,
++    ) -> i32;
++}
++unsafe extern "C" fn row(
++    data: *mut c_void,
++    n: i32,
++    values: *mut *mut c_char,
++    _: *mut *mut c_char,
++) -> i32 {
++    if n == 2 && !(*values).is_null() && !(*values.add(1)).is_null() {
++        let stamp = std::ffi::CStr::from_ptr(*values)
++            .to_str()
++            .ok()
++            .and_then(|v| v.parse::<u64>().ok());
++        let json = std::ffi::CStr::from_ptr(*values.add(1)).to_bytes();
++        if let (Some(start), Ok(v)) = (stamp, serde_json::from_slice::<serde_json::Value>(json)) {
++            *data.cast::<Option<(u64, serde_json::Value)>>() = Some((start, v));
++        }
++    }
++    0
++}
++fn latest() -> Option<(u64, serde_json::Value)> {
++    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
++        .join(r"NetEase\CloudMusic\Library\webdb.dat");
++    let path = CString::new(path.to_str()?).ok()?;
++    let mut out: Option<(u64, serde_json::Value)> = None;
++    unsafe {
++        let mut db = null_mut();
++        if sqlite3_open_v2(path.as_ptr(), &mut db, 1, std::ptr::null()) == 0 {
++            sqlite3_exec(
++                db,
++                c"SELECT max(playtime),jsonStr FROM historyTracks".as_ptr(),
++                row,
++                (&raw mut out).cast(),
++                null_mut(),
++            );
++        }
++        if !db.is_null() {
++            sqlite3_close(db);
++        }
++    }
++    out
++}
++unsafe fn active(path: &str) -> Option<bool> {
++    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
++    let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
++    let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None).ok()?;
++    let list = mgr.GetSessionEnumerator().ok()?;
++    for i in 0..list.GetCount().ok()? {
++        let Ok(s) = list.GetSession(i) else { continue };
++        if s.GetState().ok() != Some(AudioSessionStateActive) {
++            continue;
++        }
++        let Ok(pid) = s
++            .cast::<IAudioSessionControl2>()
++            .and_then(|v| v.GetProcessId())
++        else {
++            continue;
++        };
++        let p = OpenProcess(0x1000, 0, pid);
++        if p.is_null() {
++            continue;
++        }
++        let mut buf = [0u16; 1024];
++        let mut len = 1024;
++        let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut len);
++        CloseHandle(p);
++        if ok != 0 && String::from_utf16_lossy(&buf[..len as usize]).to_lowercase() == path {
++            return Some(true);
++        }
++    }
++    Some(false)
++}
++pub fn snapshot() -> Option<(String, String, Track, bool)> {
++    static LAST: std::sync::Mutex<Option<(u64, Track, bool)>> = std::sync::Mutex::new(None);
++    let mut last = LAST.lock().ok()?;
++    let (caption, playing) = unsafe {
++        let h = FindWindowW(wide("OrpheusBrowserHost").as_ptr(), std::ptr::null());
++        if h.is_null() {
++            return None;
++        }
++        let path = exe_of(h);
++        if Source::identify(&path) != Source::Netease {
++            return None;
++        }
++        let mut b = [0u16; 1024];
++        let n = GetWindowTextW(h, b.as_mut_ptr(), 1024);
++        (
++            String::from_utf16_lossy(&b[..n.max(0) as usize]),
++            active(&path)?,
++        )
++    };
++    if !playing && last.is_none() {
++        return None;
++    }
++    let (start, v) = latest()?;
++    let title = v["name"].as_str()?;
++    let artist = v["artists"]
++        .as_array()?
++        .iter()
++        .filter_map(|x| x["name"].as_str())
++        .collect::<Vec<_>>()
++        .join("/");
++    if title.is_empty() || artist.is_empty() || !caption.starts_with(&format!("{title} - ")) {
++        return None;
++    }
++    let total = v["duration"].as_u64()?;
++    let utc = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .ok()?
++        .as_millis() as u64;
++    let key = key_of((start, title, &artist));
++    let position = match last.as_ref() {
++        Some((k, t, was)) if *k == key => t.position(*was),
++        _ if playing && utc.saturating_sub(start) < total => utc.saturating_sub(start),
++        _ => return None,
++    };
++    let track = Track {
++        source: Source::Netease,
++        position,
++        total,
++        tick: now(),
++        stale: false,
++    };
++    *last = Some((key, track.clone(), playing));
++    Some((title.to_owned(), artist, track, playing))
++}
++#[test]
++#[ignore]
++fn live_snapshot() {
++    unsafe {
++        let _ = windows::Win32::System::Com::CoInitializeEx(
++            None,
++            windows::Win32::System::Com::COINIT_MULTITHREADED,
++        );
++    }
++    let (_, _, t, p) = snapshot().expect("no matching active NetEase window");
++    eprintln!("playing={p}, position={}, duration={}", t.position, t.total);
++    assert!(p && t.position < t.total);
++}
+diff --git a/plugins/topbar/src/island/personal/player.rs b/plugins/topbar/src/island/personal/player.rs
+index 1eaad31..7fb74de 100644
+--- a/plugins/topbar/src/island/personal/player.rs
++++ b/plugins/topbar/src/island/personal/player.rs
+@@ -1,50 +1,53 @@
+ use super::*;
+ 
+-unsafe fn badge(dc: HDC, m: &Media, x: i32, y: i32, d: i32, fonts: &Fonts, accent: u32) {
+-    let drawn = m.track.qq
+-        && TAPPS.with_borrow(|apps| {
+-            let Some(app) = apps
+-                .iter()
+-                .find(|a| a.key.eq_ignore_ascii_case("qqmusic.exe") && !a.icon.is_null())
+-            else {
+-                return false;
+-            };
+-            DrawIconEx(dc, x, y, app.icon, d, d, 0, null_mut(), DI_NORMAL) != 0
+-        });
+-    if drawn {
+-        return;
+-    }
+-    if m.track.qq {
+-        thread_local! {static QQ: Cell<HICON>=const{Cell::new(null_mut())};}
+-        let icon = QQ.get();
+-        let icon = if icon.is_null() {
+-            let h = item_icon(
+-                r"C:\Program Files (x86)\Tencent\QQMusic\QQMusic.exe",
+-                sc(36),
+-            );
+-            QQ.set(h);
+-            h
+-        } else {
+-            icon
+-        };
+-        if !icon.is_null() {
+-            DrawIconEx(dc, x, y, icon, d, d, 0, null_mut(), DI_NORMAL);
++unsafe fn badge(dc: HDC, m: &Media, x: i32, y: i32, d: i32, _fonts: &Fonts, accent: u32) {
++    let (key, file) = match m.track.source {
++        Source::Qq => (
++            "qqmusic.exe",
++            r"C:\Program Files (x86)\Tencent\QQMusic\QQMusic.exe",
++        ),
++        Source::Netease => (
++            "cloudmusic.exe",
++            r"C:\Program Files\NetEase\CloudMusic\cloudmusic.exe",
++        ),
++        _ => ("", ""),
++    };
++    if !key.is_empty() {
++        thread_local! {static ICONS:Cell<[Option<HICON>;2]>=const{Cell::new([None,None])};}
++        let i = (m.track.source == Source::Qq) as usize;
++        let mut icons = ICONS.get();
++        let icon = *icons[i].get_or_insert_with(|| item_icon(file, sc(36)));
++        ICONS.set(icons);
++        if !icon.is_null() && DrawIconEx(dc, x, y, icon, d, d, 0, null_mut(), DI_NORMAL) != 0 {
++            return;
++        }
++        if TAPPS.with_borrow(|apps| {
++            apps.iter()
++                .find(|a| a.key.eq_ignore_ascii_case(key) && !a.icon.is_null())
++                .is_some_and(|a| DrawIconEx(dc, x, y, a.icon, d, d, 0, null_mut(), DI_NORMAL) != 0)
++        }) {
+             return;
+         }
+     }
+-    SelectObject(dc, fonts.art);
+-    text(
+-        dc,
+-        "\u{EC4F}",
+-        RECT {
+-            left: x,
+-            top: y,
+-            right: x + d,
+-            bottom: y + d,
+-        },
+-        accent,
+-        DT_CENTER,
+-    );
++    for (f, c) in [
++        (1., accent),
++        (0.77, pal().bg),
++        (0.37, accent),
++        (0.13, pal().bg),
++    ] {
++        let size = d as f32 * f;
++        let pad = (d as f32 - size) / 2.;
++        gp_rounded(
++            dc,
++            x as f32 + pad,
++            y as f32 + pad,
++            size,
++            size,
++            size,
++            false,
++            0xff000000 | dib(c),
++        );
++    }
+ }
+ 
+ fn mmss(ms: u64) -> String {
+@@ -94,9 +97,9 @@ pub(in crate::island) unsafe fn paint(
+     if !large {
+         badge(dc, m, sc(11), mid - sc(10), sc(20), fonts, accent);
+         SelectObject(dc, fonts.semi);
+-        text(
++        motion::label(
+             dc,
+-            line.as_deref().unwrap_or(title),
++            line.as_ref().map_or(title, |l| l.text.as_str()),
+             RECT {
+                 left: sc(39),
+                 right: w - sc(39),
+@@ -104,25 +107,11 @@ pub(in crate::island) unsafe fn paint(
+                 bottom: h,
+             },
+             ink,
+-            DT_CENTER,
++            dim,
++            line.as_ref(),
++            phase,
+         );
+-        if m.playing {
+-            equalizer(dc, w - sc(31), mid, phase, accent)
+-        } else {
+-            SelectObject(dc, fonts.glyph);
+-            text(
+-                dc,
+-                "\u{E769}",
+-                RECT {
+-                    left: w - sc(34),
+-                    right: w - sc(10),
+-                    top: 0,
+-                    bottom: h,
+-                },
+-                dim,
+-                DT_CENTER,
+-            )
+-        }
++        motion::wave(dc, w - sc(31), mid, phase, accent, m.playing);
+     } else {
+         let shift = sc(8) - ((1. - progress) * sc(8) as f32) as i32;
+         let top = sc(7) + shift;
+@@ -154,15 +143,27 @@ pub(in crate::island) unsafe fn paint(
+             DT_LEFT,
+         );
+         if m.playing {
+-            equalizer(dc, w - sc(41), top + sc(18), phase, accent)
++            motion::wave(dc, w - sc(41), top + sc(18), phase, accent, true)
+         }
+         let pos = track.position(m.playing);
+         if let Some(lyric) = line {
+             SelectObject(dc, fonts.semi);
+-            text(dc, &lyric, rect(20, 55, 20, 81), ink, DT_CENTER);
++            motion::label(
++                dc,
++                &lyric.text,
++                rect(20, 55, 20, 81),
++                ink,
++                dim,
++                Some(&lyric),
++                phase,
++            );
+         } else {
+             SelectObject(dc, fonts.small);
+-            let source = if track.qq { "QQ 音乐" } else { "♫" };
++            let source = match track.source {
++                Source::Qq => "QQ 音乐",
++                Source::Netease => "网易云音乐",
++                _ => "媒体播放",
++            };
+             text(dc, source, rect(20, 55, 20, 81), dim, DT_CENTER);
+         }
+         if track.total > 0 {
+@@ -210,34 +211,38 @@ pub(in crate::island) unsafe fn paint(
+                     DT_RIGHT,
+                 );
+             }
+-            SelectObject(dc, fonts.glyph);
+-            for (i, r) in media_buttons(w, h).into_iter().enumerate() {
+-                let hovered = hot == i as i32;
+-                if i == 1 || hovered {
+-                    round_fill(
++            if m.session.is_none() {
++                text(dc, "网易云音乐", rect(80, 102, 80, 126), dim, DT_CENTER);
++            } else {
++                SelectObject(dc, fonts.glyph);
++                for (i, r) in media_buttons(w, h).into_iter().enumerate() {
++                    let hovered = hot == i as i32;
++                    if i == 1 || hovered {
++                        round_fill(
++                            dc,
++                            r,
++                            if i == 1 {
++                                mix(ink, accent, if hovered { 0.62 } else { 0. })
++                            } else {
++                                mix(pal().bg, ink, 0.12)
++                            },
++                            (r.bottom - r.top) as f32,
++                        );
++                    }
++                    let symbol = match i {
++                        0 => "\u{E892}",
++                        2 => "\u{E893}",
++                        _ if m.playing => "\u{E769}",
++                        _ => "\u{E768}",
++                    };
++                    text(
+                         dc,
++                        symbol,
+                         r,
+-                        if i == 1 {
+-                            mix(ink, accent, if hovered { 0.62 } else { 0. })
+-                        } else {
+-                            mix(pal().bg, ink, 0.12)
+-                        },
+-                        (r.bottom - r.top) as f32,
++                        if i == 1 { pal().bg } else { ink },
++                        DT_CENTER,
+                     );
+                 }
+-                let symbol = match i {
+-                    0 => "\u{E892}",
+-                    2 => "\u{E893}",
+-                    _ if m.playing => "\u{E769}",
+-                    _ => "\u{E768}",
+-                };
+-                text(
+-                    dc,
+-                    symbol,
+-                    r,
+-                    if i == 1 { pal().bg } else { ink },
+-                    DT_CENTER,
+-                );
+             }
+         }
+     }
+diff --git a/plugins/topbar/src/quick.rs b/plugins/topbar/src/quick.rs
+index 44f783d9b4d145d0d0e638546cc8e62f7d532ae9..0f73b0028006d5078975a04c917288a73a253081 100644
+GIT binary patch
+delta 848
+zcmZ{i!HU~35QbUWLfKmnd)d>3LXg0CFWE!9xZ6Fpu-iiDtq>G@(ul~C(a33**tjpy
+zlY8h>ltP}MkI)C`JM<B%*m2s0MxcxMHS_=9%(u@czrUP(zaE|D#f&9ZION+Gqi0VZ
+z6@<<C=$vhGi*pJlrmzWCSEt~QoJ0G{c!*le6sE9gUS6L)*TTsa@>nPpCdz2^in-J&
+zE2)G{`?vWzX3dZBpkBrC#0ghW6unjAUg{6L73>=HXE+23yVf^({*KVzniSQm)Yp|X
+zHOr~k6_;t*iK0lRsGXeOv!P5wXQt$=ugo|f#J%K=TcG9a(5&LHvFHk`VPZ05`w&-E
+ztEjfG$Cr<L9Q6YnfkuaddMpYZWQD(Rc9fG(G{{0hQ%|)ELB3}fV_m{J%sUp~h3n8+
+zkt{=M*|z~|KZGdi5*z|}>8^Eao;m3h2EsZ?E@=M;`;wf;d%sacTI94aj{RlstFXR#
+zSsrm&d)g0ddgXs?{^QcaJs8dW3_RdlOr_Wm5=o<@JHIBuan}{^Sa#EB>Nt6SaRE1=
+zOd=HQ49`3x=mWt*5NHEFxu)D$7s4H`&;p@OAyG0}5;y|_$O(lov*x2;tFZOx_qzEM
+cpIsiAPgZ8(-t}(#bi3btzdP0TSN!wo9|TJn@&Et;
+
+delta 32
+ocmew`g>hXk;|6<^&0Zz~teekR8L&*A=8!!3qzKRE4UPvm0M}X!%m4rY
+

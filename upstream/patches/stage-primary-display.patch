@@ -1,0 +1,22 @@
+diff --git a/stage_mgr_go/internal/app/app.go b/stage_mgr_go/internal/app/app.go
+index 3ea704c..a5564f4 100644
+--- a/stage_mgr_go/internal/app/app.go
++++ b/stage_mgr_go/internal/app/app.go
+@@ -321,7 +321,16 @@ func Start(o Options) *App {
+ 
+ // managed reports whether Stage Manager arranges the windows of a display.
+ func (a *App) managed(d *display) bool {
+-	return a.settings.DisplayEnabled(d.mon.Device)
++	// The personal layout keeps Stage Manager on the primary display. A
++	// secondary display still keeps its normal Windows desktop and taskbar.
++	primaryKnown := false
++	for _, x := range a.displays {
++		if x.mon.Primary {
++			primaryKnown = true
++			break
++		}
++	}
++	return (!primaryKnown || d.mon.Primary) && a.settings.DisplayEnabled(d.mon.Device)
+ }
+ 
+ // live reports whether work begun for display d, back on the main thread

@@ -1,0 +1,24 @@
+diff --git a/plugins/topbar/src/tray.rs b/plugins/topbar/src/tray.rs
+index 8e61f4c..ed62f7d 100644
+--- a/plugins/topbar/src/tray.rs
++++ b/plugins/topbar/src/tray.rs
+@@ -389,11 +389,18 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
+     if msg == WM_COPYDATA {
+         let c = &*(lp as *const Cds);
+         if c.dw == 1 && c.cb as usize >= TRAY_DATA && !c.p.is_null() {
++            // Icon animation sends a burst of NIM_MODIFY messages. Only an add/remove or
++            // visibility change alters the tray layout, so do not rebuild the menu on every frame.
++            let before_layout = (bar_idx(), chevron_shown());
+             let changed = tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
++            let layout_changed = before_layout != (bar_idx(), chevron_shown());
+             second::invalidate(); // the icons kept on the other monitors' bars
+             if changed {
+                 let bar = BAR.load(Relaxed) as HWND;
+-                if !bar.is_null() { menubar::refresh(); super::repaint_if_changed(bar, false); }
++                if !bar.is_null() {
++                    if layout_changed { menubar::refresh(); }
++                    super::repaint_if_changed(bar, false);
++                }
+             }
+             return 1;
+         }

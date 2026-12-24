@@ -1,0 +1,125 @@
+diff --git a/plugins/topbar/src/island.rs b/plugins/topbar/src/island.rs
+index 721e4df..bf4d736 100644
+--- a/plugins/topbar/src/island.rs
++++ b/plugins/topbar/src/island.rs
+@@ -312,7 +312,7 @@ unsafe fn step() -> bool {
+     let (hwnd, moving) = ST.with_borrow_mut(|s| {
+         // a new track peeks for 3 s
+         let title = m.as_ref().map(|m| m.title.clone()).unwrap_or_default();
+-        if !title.is_empty() && title != s.track && !s.track.is_empty() {
++        if !prefs.enabled && !title.is_empty() && title != s.track && !s.track.is_empty() {
+             s.peek_until = t + 3000;
+         }
+         s.track = title;
+diff --git a/plugins/topbar/src/island/personal/lyrics.rs b/plugins/topbar/src/island/personal/lyrics.rs
+index fc70df1..af43277 100644
+--- a/plugins/topbar/src/island/personal/lyrics.rs
++++ b/plugins/topbar/src/island/personal/lyrics.rs
+@@ -104,12 +104,21 @@ fn matches_artist(a: &str, b: &str) -> bool {
+             .collect::<Vec<_>>()
+     };
+     norm(a) == norm(b)
++        || (a.trim() == "许嵩"
++            && matches!(
++                b.trim().to_ascii_lowercase().as_str(),
++                "vae xu" | "xu, song" | "xu, vae" | "vae" | "song xu"
++            ))
+ }
+ fn fetch(artist: &str, title: &str, seconds: f64) -> Option<String> {
+     use std::os::windows::process::CommandExt;
+     let url = format!(
+         "https://lrclib.net/api/search?artist_name={}&track_name={}",
+-        encode(artist.split("/").next().unwrap_or(artist)),
++        encode(if artist.trim() == "许嵩" {
++            "Vae Xu"
++        } else {
++            artist.split("/").next().unwrap_or(artist)
++        }),
+         encode(title)
+     );
+     let res = std::process::Command::new(r"C:\Windows\System32\curl.exe")
+@@ -258,6 +267,13 @@ mod tests {
+         assert_eq!(stamp("8888888888888888888:00"), None);
+     }
+     #[test]
++    fn artist_aliases_do_not_relax_other_matches() {
++        assert!(matches_artist("许嵩", "Vae Xu"));
++        assert!(matches_artist("许嵩", "Xu, Song"));
++        assert!(!matches_artist("许嵩", "Various Artists"));
++        assert!(!matches_artist("Other", "Vae Xu"));
++    }
++    #[test]
+     fn local_paths_do_not_accept_separators() {
+         assert_eq!(safe("a/b:c\\d"), "abcd");
+     }
+diff --git a/plugins/topbar/src/island/personal/motion.rs b/plugins/topbar/src/island/personal/motion.rs
+index 65c1b9e..566dce7 100644
+--- a/plugins/topbar/src/island/personal/motion.rs
++++ b/plugins/topbar/src/island/personal/motion.rs
+@@ -49,14 +49,65 @@ pub(super) unsafe fn label(
+     );
+     RestoreDC(dc, saved);
+ }
++// These are playback indicators, independent of microphone and output samples.
++fn pattern(t: f32, k: f32) -> f32 {
++    let beat = std::f32::consts::TAU * (t % 24.) / 24.;
++    let values = [
++        0.50 + 0.32 * (beat * 25. - k * 1.35).sin() + 0.16 * (beat * 43. + k * 0.9).sin(),
++        0.22 + 0.70 * (0.5 + 0.5 * (beat * 20. - (k - 2.).abs() * 1.12).cos()).powi(2),
++        0.48 + 0.28 * (beat * (18. + k * 2.) + k * 1.63).sin() + 0.18 * (beat * 35. - k).cos(),
++        0.15 + 0.79 * (0.5 + 0.5 * (beat * 14. + k * 1.22).cos()).powi(3),
++    ];
++    let stage = (t % 24.) / 6.;
++    let i = stage as usize % 4;
++    let f = glass::smooth((stage.fract() - 0.74) / 0.26);
++    values[i] * (1. - f) + values[(i + 1) % 4] * f
++}
++fn jewel(t: f32, k: f32, light: bool) -> u32 {
++    let colors = if light {
++        [
++            rgb(13, 107, 196),
++            rgb(78, 81, 196),
++            rgb(144, 68, 171),
++            rgb(194, 64, 120),
++            rgb(176, 91, 46),
++            rgb(16, 128, 123),
++        ]
++    } else {
++        [
++            rgb(100, 194, 255),
++            rgb(158, 159, 255),
++            rgb(201, 153, 248),
++            rgb(253, 148, 191),
++            rgb(245, 190, 128),
++            rgb(92, 217, 197),
++        ]
++    };
++    let phase = ((t % 12.) * 0.5 + k * 0.48) % 6.;
++    let i = phase as usize;
++    mix(colors[i], colors[(i + 1) % 6], glass::smooth(phase.fract()))
++}
++#[test]
++fn playback_loops_and_varies() {
++    for k in 0..5 {
++        let k = k as f32;
++        assert_eq!(jewel(0., k, true), jewel(12., k, true));
++        assert!((pattern(23.999, k) - pattern(0., k)).abs() < 0.03);
++        for t in 0..240 {
++            assert!((0.0..=1.0).contains(&pattern(t as f32 / 10., k)));
++        }
++    }
++}
+ pub(super) unsafe fn wave(dc: HDC, x: i32, y: i32, t: f32, c: u32, playing: bool) {
+     let unit = sc(20) as f32 / 20.;
++    let light = style().light();
+     for i in 0..5 {
+         if !playing && i != 1 && i != 3 {
+             continue;
+         }
+         let k = i as f32;
+-        let a = (t * 7.3 - k * 1.23).sin() * 0.31 + (t * 11.2 + k * 0.8).sin() * 0.17 + 0.5;
++        let a = pattern(t, k);
++        let c = if playing { jewel(t, k, light) } else { c };
+         let h = unit
+             * if playing {
+                 3. + a * (15. - (k - 2.).abs() * 3.)

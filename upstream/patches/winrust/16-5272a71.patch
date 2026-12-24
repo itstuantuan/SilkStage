@@ -1,0 +1,165 @@
+diff --git a/plugins/topbar/src/island.rs b/plugins/topbar/src/island.rs
+index e59634d..721e4df 100644
+--- a/plugins/topbar/src/island.rs
++++ b/plugins/topbar/src/island.rs
+@@ -80,7 +80,41 @@ fn media() -> Option<crate::quick::Media> {
+     crate::quick::MEDIA.lock().ok().and_then(|m| m.clone()).filter(|m| !personal::prefs().enabled || !m.track.stale)
+ }
+ fn now() -> u64 {
+-    unsafe { GetTickCount64() }
++    use std::{sync::OnceLock, time::Instant};
++    static START: OnceLock<(Instant,u64)> = OnceLock::new();
++    let (origin, ticks) = START.get_or_init(|| (Instant::now(), unsafe { GetTickCount64() }));
++    ticks.saturating_add(origin.elapsed().as_millis() as u64)
++}
++
++// A single outstanding frame. Deadlines include the previous drawing time.
++// The worker blocks on the channel when the shape and playback are idle.
++const WM_FRAME: u32 = WM_APP + 42;
++static FRAME_PENDING: AtomicBool = AtomicBool::new(false);
++unsafe fn next_frame(h: HWND) {
++    use std::{sync::{OnceLock, mpsc::{sync_channel, SyncSender}}, time::{Instant, Duration}};
++    static CLOCK: OnceLock<Option<SyncSender<isize>>> = OnceLock::new();
++    if !personal::prefs().enabled { SetTimer(h,TIMER,FRAME_MS,None); return; }
++    if FRAME_PENDING.swap(true,Relaxed) {return;}
++    let clock=CLOCK.get_or_init(|| {
++        let (tx,rx)=sync_channel::<isize>(1);
++        std::thread::Builder::new().name("island-frame".into()).spawn(move || {
++            let interval=Duration::from_nanos(16_666_667);
++            let mut deadline=Instant::now();
++            while let Ok(window)=rx.recv(){
++                let start=Instant::now();
++                if deadline>start { std::thread::sleep(deadline-start); }
++                let sent=Instant::now();
++                deadline=if sent.saturating_duration_since(deadline)>interval/2 { sent+interval } else { deadline+interval };
++                if unsafe { PostMessageW(window as HWND,WM_FRAME,0,0) }==0 {FRAME_PENDING.store(false,Relaxed);}
++            }
++        }).ok().map(|_|tx)
++    });
++    if clock.as_ref().is_some_and(|tx|tx.try_send(h as isize).is_ok()){
++        KillTimer(h,TIMER);
++    }else{
++        FRAME_PENDING.store(false,Relaxed);
++        SetTimer(h,TIMER,FRAME_MS,None);
++    }
+ }
+ 
+ /// A fullscreen game, video or presentation, as Windows itself reports it (QUNS_BUSY / D3D fullscreen / presentation).
+@@ -194,7 +228,7 @@ pub(crate) unsafe fn update() {
+     poll_media();
+     watch_media();
+     let h = ST.with_borrow(|s| s.hwnd);
+-    SetTimer(h, TIMER, FRAME_MS, None); // step() fades it in or out and slows the timer when it rests
++    next_frame(h); // step() fades it in or out and slows the timer when it rests
+ }
+ 
+ /// Reads the media session on a worker thread (WinRT calls wait); one at a time.
+@@ -586,7 +620,8 @@ unsafe fn pointer_in(hwnd: HWND) -> Option<(i32, i32)> {
+ 
+ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+     match msg {
+-        WM_TIMER if wp == TIMER => {
++        WM_TIMER | WM_FRAME if msg==WM_FRAME || wp == TIMER => {
++            if msg==WM_FRAME {FRAME_PENDING.store(false,Relaxed);}
+             MOVE_PENDING.set(false);
+             // the hover follows the pointer itself: WM_MOUSELEAVE misses a pointer that leaves while the window shrinks
+             let over = pointer_in(h);
+@@ -601,6 +636,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+                 (s.hover, s.hot) = (hover, hot);
+                 c
+             });
++            // Bound the first spring step after a long idle so the initial shape is visible.
++            if changed { ST.with_borrow_mut(|s| s.last_frame=s.last_frame.max(now().saturating_sub(16))); }
+             let moving = step() || changed;
+             // full frame rate only while the shape moves; the stock equalizer alone gets 20 fps; at rest once a second
+             let (hover, alpha) = ST.with_borrow(|s| (s.hover, s.alpha));
+@@ -624,19 +661,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+             if !on() && alpha == 0.0 {
+                 KillTimer(h, TIMER); // switched off: nothing runs until update() is called again
+             } else {
+-                SetTimer(h, TIMER, ms, None);
++                if ms==FRAME_MS {next_frame(h);} else {SetTimer(h, TIMER, ms, None);}
+             }
+             0
+         }
+         WM_MEDIA => {
+-            SetTimer(h, TIMER, FRAME_MS, None); // the new track (and its 3 s peek) at once
++            next_frame(h); // the new track (and its 3 s peek) at once
+             0
+         }
+         WM_MOUSEMOVE => {
+             // Resetting the same timer on every move can postpone the first
+             // hover frame indefinitely on high-rate mice.
+             if !MOVE_PENDING.replace(true) {
+-                SetTimer(h, TIMER, FRAME_MS, None);
++                next_frame(h);
+             }
+             0
+         }
+@@ -651,7 +688,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+                     s.folded = false;
+                 }),
+             }
+-            SetTimer(h, TIMER, FRAME_MS, None);
++            next_frame(h);
+             0
+         }
+         WM_RBUTTONUP => {
+@@ -673,7 +710,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+                 s.peek_until = 0;
+                 s.hover = false;
+             });
+-            SetTimer(h, TIMER, FRAME_MS, None);
++            next_frame(h);
+             0
+         }
+         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+@@ -690,7 +727,7 @@ pub(crate) unsafe fn wake() {
+     let h = ST.with_borrow(|s| s.hwnd);
+     if !h.is_null() {
+         retop(h);
+-        SetTimer(h, TIMER, FRAME_MS, None);
++        next_frame(h);
+     }
+ }
+ 
+diff --git a/plugins/topbar/src/island/personal/glass.rs b/plugins/topbar/src/island/personal/glass.rs
+index f28e71e..8593b9b 100644
+--- a/plugins/topbar/src/island/personal/glass.rs
++++ b/plugins/topbar/src/island/personal/glass.rs
+@@ -28,7 +28,11 @@ pub fn surface(px: &mut [u32], w: i32, h: i32, radius: f32, dark: bool) {
+         for (x, p) in row.iter_mut().enumerate() {
+             let u = (x as f32 + 0.5) / fw;
+             let ix = (x as f32 + 0.5 - fw * 0.5).abs() - (fw * 0.5 - r);
+-            let edge = r - ix.max(0.0).hypot(iy.max(0.0)) - ix.max(iy).min(0.0);
++            let edge = r - if ix > 0. && iy > 0. {
++                (ix * ix + iy * iy).sqrt()
++            } else {
++                ix.max(iy)
++            };
+             let rim = (1.0 - edge / 2.1).clamp(0., 1.);
+             let shine = (1.0 - (u + v * 0.26 - 0.21).abs() * 2.8).max(0.);
+             let glow = (1.0 - v).powi(4) * (0.32 + 0.68 * shine) + 0.13 * shine;
+diff --git a/plugins/topbar/src/island/personal/player.rs b/plugins/topbar/src/island/personal/player.rs
+index 0501126..25741ac 100644
+--- a/plugins/topbar/src/island/personal/player.rs
++++ b/plugins/topbar/src/island/personal/player.rs
+@@ -162,10 +162,14 @@ pub(in crate::island) unsafe fn paint(
+             );
+         } else {
+             SelectObject(dc, fonts.small);
+-            let source = match track.source {
+-                Source::Qq => "QQ 音乐",
+-                Source::Netease => "网易云音乐",
+-                _ => "媒体播放",
++            let source = if label_only {
++                "暂无同步歌词"
++            } else {
++                match track.source {
++                    Source::Qq => "QQ 音乐",
++                    Source::Netease => "网易云音乐",
++                    _ => "媒体播放",
++                }
+             };
+             text(
+                 dc,

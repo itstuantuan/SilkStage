@@ -1,0 +1,182 @@
+diff --git a/plugins/topbar/src/custom_island.rs b/plugins/topbar/src/custom_island.rs
+index 46434e6..2adb2a3 100644
+--- a/plugins/topbar/src/custom_island.rs
++++ b/plugins/topbar/src/custom_island.rs
+@@ -200,6 +200,55 @@ fn controls_visible(h:i32)->bool{
+     if personal::prefs().enabled {h>=sc(148)}else{has_controls(h)}
+ }
+ 
++// A desktop NetEase snapshot has no Windows media session. Route only
++// that player to its own command channel, never to the global media keys.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum ControlRoute { Session, Netease }
++
++fn control_route(session: bool, source: personal::Source) -> Option<ControlRoute> {
++    if session { Some(ControlRoute::Session) }
++    else if source == personal::Source::Netease { Some(ControlRoute::Netease) }
++    else { None }
++}
++
++fn controls_for(m: &crate::quick::Media) -> Option<ControlRoute> {
++    control_route(m.session.is_some(), m.track.source)
++}
++
++fn control_hit(w: i32, h: i32, x: i32, y: i32) -> Option<(ControlRoute, usize)> {
++    if !controls_visible(h) { return None; }
++    let i = media_buttons(w, h).iter().position(|r| hit(r, x, y))?;
++    Some((controls_for(&media()?)?, i))
++}
++
++fn player_action(route: ControlRoute, i: usize) {
++    match route {
++        ControlRoute::Session => crate::quick::media(i as u8),
++        ControlRoute::Netease => {
++            crate::quick::netease_command(i as i32);
++            // No SMTC state event for this client. Re-read once the audio
++            // endpoint and song metadata have had a chance to catch up.
++            std::thread::spawn(|| {
++                std::thread::sleep(std::time::Duration::from_millis(420));
++                poll_media();
++                std::thread::sleep(std::time::Duration::from_millis(900));
++                poll_media();
++            });
++        }
++    }
++}
++
++#[test]
++fn island_player_routes_only_known_players() {
++    use personal::Source::*;
++    assert_eq!(control_route(false, Netease), Some(ControlRoute::Netease));
++    assert_eq!(control_route(false, Other), None);
++    assert_eq!(control_route(false, Qq), None);
++    for source in [Netease, Qq, Other] {
++        assert_eq!(control_route(true, source), Some(ControlRoute::Session));
++    }
++}
++
+ fn hit(r: &RECT, x: i32, y: i32) -> bool {
+     x >= r.left && x < r.right && y >= r.top && y < r.bottom
+ }
+@@ -640,7 +689,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+             // the hover follows the pointer itself: WM_MOUSELEAVE misses a pointer that leaves while the window shrinks
+             let over = pointer_in(h);
+             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
+-            let hot = over.filter(|_| controls_visible(hh)).and_then(|(x, y)| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).map_or(-1, |i| i as i32);
++            let hot = over.and_then(|(x, y)| control_hit(w, hh, x, y)).map_or(-1, |(_, i)| i as i32);
+             let changed = ST.with_borrow_mut(|s| {
+                 let hover = over.is_some() && s.alpha > 0.5;
+                 let c = s.hover != hover || s.hot != hot;
+@@ -694,9 +743,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
+         WM_LBUTTONDOWN => {
+             let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16 & 0xFFFF) as i16 as i32);
+             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
+-            let button = (controls_visible(hh) && media().is_some_and(|m|m.session.is_some())).then(|| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).flatten();
+-            match button {
+-                Some(i) => crate::quick::media(i as u8),
++            match control_hit(w, hh, x, y) {
++                Some((route, i)) => player_action(route, i),
+                 None => ST.with_borrow_mut(|s| {
+                     s.pinned = !s.pinned;
+                     s.folded = false;
+diff --git a/plugins/topbar/src/island/personal/player.rs b/plugins/topbar/src/island/personal/player.rs
+index 1462d17..749f6a5 100644
+--- a/plugins/topbar/src/island/personal/player.rs
++++ b/plugins/topbar/src/island/personal/player.rs
+@@ -119,7 +119,7 @@ pub(in crate::custom_island) unsafe fn paint(
+     } else {
+         let shift = sc(8) - ((1. - progress) * sc(8) as f32) as i32;
+         // Balance visible ink, not the empty box formerly occupied by a 40-DIP control.
+-        let label_only = m.session.is_none();
++        let label_only = controls_for(m).is_none();
+         let top = sc(if label_only { 7 } else { 10 }) + shift;
+         let (line_y, rail_y) = if label_only { (75, 101) } else { (70, 86) };
+         badge(dc, m, sc(21), top, sc(36), fonts, accent);
+@@ -229,20 +229,7 @@ pub(in crate::custom_island) unsafe fn paint(
+                     DT_RIGHT,
+                 );
+             }
+-            if m.session.is_none() {
+-                text(
+-                    dc,
+-                    "网易云音乐",
+-                    RECT {
+-                        left: sc(80),
+-                        right: w - sc(80),
+-                        top: cy - sc(11),
+-                        bottom: cy + sc(11),
+-                    },
+-                    dim,
+-                    DT_CENTER,
+-                );
+-            } else {
++            if !label_only {
+                 SelectObject(dc, fonts.glyph);
+                 for (i, r) in media_buttons(w, h).into_iter().enumerate() {
+                     let hovered = hot == i as i32;
+diff --git a/plugins/topbar/src/island/personal/netease.rs b/plugins/topbar/src/island/personal/netease.rs
+index 01ca53e..69de8af 100644
+--- a/plugins/topbar/src/island/personal/netease.rs
++++ b/plugins/topbar/src/island/personal/netease.rs
+@@ -113,9 +113,6 @@ pub fn snapshot() -> Option<(String, String, Track, bool)> {
+             active(&path)?,
+         )
+     };
+-    if !playing && last.is_none() {
+-        return None;
+-    }
+     let (start, v) = latest()?;
+     let title = v["name"].as_str()?;
+     let artist = v["artists"]
+@@ -133,21 +130,39 @@ pub fn snapshot() -> Option<(String, String, Track, bool)> {
+         .ok()?
+         .as_millis() as u64;
+     let key = key_of((start, title, &artist));
+-    let position = match last.as_ref() {
+-        Some((k, t, was)) if *k == key => t.position(*was),
+-        _ if playing && utc.saturating_sub(start) < total => utc.saturating_sub(start),
+-        _ => return None,
+-    };
+-    let track = Track {
+-        source: Source::Netease,
+-        position,
+-        total,
+-        tick: now(),
+-        stale: false,
+-    };
++    let previous = last.as_ref().filter(|(k, _, _)| *k == key)
++        .map(|(_, t, was)| (t, *was));
++    let track = timeline(previous, playing, utc.saturating_sub(start), total, now());
+     *last = Some((key, track.clone(), playing));
+     Some((title.to_owned(), artist, track, playing))
+ }
++
++// A paused client may predate the Dock process. Its caption still identifies
++// the player, but wall-clock age cannot recover a paused or repeated song.
++// A zero total suppresses both the progress bar and timed lyrics.
++fn timeline(previous: Option<(&Track, bool)>, playing: bool, age: u64, total: u64, tick: u64) -> Track {
++    let (position, total) = match previous {
++        Some((t, was)) => (t.position(was), t.total),
++        None if playing && age < total => (age, total),
++        None => (0, 0),
++    };
++    Track { source: Source::Netease, position, total, tick, stale: false }
++}
++
++#[test]
++fn island_player_restarts_without_a_reliable_clock() {
++    for (playing, age) in [(false, 700), (true, 676000)] {
++        let t = timeline(None, playing, age, 313000, 0);
++        assert_eq!((t.source, t.stale, t.total), (Source::Netease, false, 0));
++        let resumed = timeline(Some((&t, false)), true, age + 100, 0, 0);
++        assert_eq!(resumed.total, 0);
++    }
++    let fresh = timeline(None, true, 1200, 313000, 0);
++    assert_eq!((fresh.total, fresh.position), (313000, 1200));
++    let paused = timeline(Some((&fresh, false)), false, 700000, 313000, 0);
++    assert_eq!((paused.total, paused.position), (313000, 1200));
++}
++
+ #[test]
+ #[ignore]
+ fn live_snapshot() {

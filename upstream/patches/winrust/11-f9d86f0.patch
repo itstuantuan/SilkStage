@@ -1,0 +1,44 @@
+diff --git a/plugins/topbar/src/tray.rs b/plugins/topbar/src/tray.rs
+index 5c4957d..8df0ce8 100644
+--- a/plugins/topbar/src/tray.rs
++++ b/plugins/topbar/src/tray.rs
+@@ -1,6 +1,30 @@
+ //! topbar: tray (split out of main.rs; shares its items through `super::*`).
+ use super::*;
+ 
++// Local visual overrides only. Keep the original shell callback and identity.
++unsafe fn personal_icon(key: &str, original: HICON) -> HICON {
++    if !matches!(key, "cindy.exe" | "yolo-panel-desktop.exe") {
++        return CopyIcon(original);
++    }
++    if let Some(root) = std::env::var_os("LOCALAPPDATA") {
++        let dir = std::path::PathBuf::from(&root).join(r"WinRust\Tray");
++        let size = icon_sc(16).clamp(16, 96);
++        if key == "cindy.exe" && dir.join("cindy-original").exists() {
++            let exe = std::path::PathBuf::from(root).join(r"Programs\Cindy\Cindy.exe");
++            let mut icon = null_mut();
++            if PrivateExtractIconsW(wide(&exe.to_string_lossy()).as_ptr(), 0, size, size, &mut icon, null_mut(), 1, 0) == 1 && !icon.is_null() {
++                return icon;
++            }
++        } else if key == "yolo-panel-desktop.exe" {
++            let file = dir.join("panel.ico");
++            let icon = LoadImageW(null_mut(), wide(&file.to_string_lossy()).as_ptr(), IMAGE_ICON, size, size, LR_LOADFROMFILE);
++            if !icon.is_null() {
++                return icon;
++            }
++        }
++    }
++    CopyIcon(original)
++}
+ /// First top-level window of the class that is not our own tray host (explorer's real taskbar).
+ pub(crate) unsafe fn find_other(class: &str) -> HWND {
+     let (c, mut h) = (wide(class), null_mut());
+@@ -83,7 +107,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
+                     x.cb = u(24);
+                 }
+                 if flags & 2 != 0 {
+-                    let ic = CopyIcon(u(28) as i32 as isize as HICON);
++                    let ic = personal_icon(&x.key, u(28) as i32 as isize as HICON);
+                     if !ic.is_null() {
+                         if !x.icon.is_null() {
+                             DestroyIcon(x.icon);

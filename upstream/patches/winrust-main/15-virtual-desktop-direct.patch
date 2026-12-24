@@ -1,0 +1,385 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 9c8b863..88ce2f1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -107,8 +107,8 @@ dependencies = [
+  "accesskit_consumer",
+  "hashbrown 0.17.1",
+  "static_assertions",
+- "windows",
+- "windows-core",
++ "windows 0.62.2",
++ "windows-core 0.62.2",
+ ]
+ 
+ [[package]]
+@@ -1165,7 +1165,7 @@ dependencies = [
+  "log",
+  "presser",
+  "thiserror 2.0.21",
+- "windows",
++ "windows 0.62.2",
+ ]
+ 
+ [[package]]
+@@ -1436,6 +1436,22 @@ version = "0.25.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
+ 
++[[package]]
++name = "macro_rules_attribute"
++version = "0.2.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b3ae8f6d608c795738406608304d30a2dfbdc8e58e44f7ba43236da5208ded3c"
++dependencies = [
++ "macro_rules_attribute-proc_macro",
++ "pastey",
++]
++
++[[package]]
++name = "macro_rules_attribute-proc_macro"
++version = "0.2.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
++
+ [[package]]
+ name = "memchr"
+ version = "2.8.3"
+@@ -2020,6 +2036,12 @@ dependencies = [
+  "windows-link 0.2.1",
+ ]
+ 
++[[package]]
++name = "pastey"
++version = "0.2.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
++
+ [[package]]
+ name = "percent-encoding"
+ version = "2.3.2"
+@@ -2074,7 +2096,7 @@ name = "photoview"
+ version = "0.1.0"
+ dependencies = [
+  "embed-resource",
+- "windows",
++ "windows 0.62.2",
+  "windows-sys 0.61.2",
+  "winrust-common",
+ ]
+@@ -2145,7 +2167,7 @@ dependencies = [
+  "ed25519-dalek",
+  "embed-resource",
+  "sha2",
+- "windows",
++ "windows 0.62.2",
+  "windows-sys 0.61.2",
+  "winrust-common",
+ ]
+@@ -2428,8 +2450,8 @@ version = "0.1.0"
+ dependencies = [
+  "embed-resource",
+  "sevenz-rust2",
+- "windows",
+- "windows-core",
++ "windows 0.62.2",
++ "windows-core 0.62.2",
+  "windows-sys 0.61.2",
+  "winrust-common",
+  "zip",
+@@ -2457,7 +2479,7 @@ name = "rust-settings"
+ version = "0.1.0"
+ dependencies = [
+  "embed-resource",
+- "windows",
++ "windows 0.62.2",
+  "windows-sys 0.61.2",
+  "winrust-common",
+ ]
+@@ -2884,7 +2906,7 @@ dependencies = [
+  "ntapi",
+  "objc2-core-foundation",
+  "objc2-io-kit",
+- "windows",
++ "windows 0.62.2",
+ ]
+ 
+ [[package]]
+@@ -3039,10 +3061,11 @@ dependencies = [
+  "image-webp",
+  "rust-glass",
+  "serde_json",
+- "windows",
+- "windows-core",
++ "windows 0.62.2",
++ "windows-core 0.62.2",
+  "windows-sys 0.61.2",
+  "winrust-common",
++ "winvd",
+ ]
+ 
+ [[package]]
+@@ -3491,8 +3514,8 @@ dependencies = [
+  "thiserror 2.0.21",
+  "wgpu-naga-bridge",
+  "wgpu-types",
+- "windows",
+- "windows-core",
++ "windows 0.62.2",
++ "windows-core 0.62.2",
+ ]
+ 
+ [[package]]
+@@ -3549,6 +3572,16 @@ version = "0.4.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
+ 
++[[package]]
++name = "windows"
++version = "0.58.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dd04d41d93c4992d421894c18c8b43496aa748dd4c081bac0dc93eb0489272b6"
++dependencies = [
++ "windows-core 0.58.0",
++ "windows-targets",
++]
++
+ [[package]]
+ name = "windows"
+ version = "0.62.2"
+@@ -3556,7 +3589,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
+ dependencies = [
+  "windows-collections",
+- "windows-core",
++ "windows-core 0.62.2",
+  "windows-future",
+  "windows-numerics",
+ ]
+@@ -3567,7 +3600,20 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
+ dependencies = [
+- "windows-core",
++ "windows-core 0.62.2",
++]
++
++[[package]]
++name = "windows-core"
++version = "0.58.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6ba6d44ec8c2591c134257ce647b7ea6b20335bf6379a27dac5f1641fcf59f99"
++dependencies = [
++ "windows-implement 0.58.0",
++ "windows-interface 0.58.0",
++ "windows-result 0.2.0",
++ "windows-strings 0.1.0",
++ "windows-targets",
+ ]
+ 
+ [[package]]
+@@ -3576,11 +3622,11 @@ version = "0.62.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
+ dependencies = [
+- "windows-implement",
+- "windows-interface",
++ "windows-implement 0.60.2",
++ "windows-interface 0.59.3",
+  "windows-link 0.2.1",
+- "windows-result",
+- "windows-strings",
++ "windows-result 0.4.1",
++ "windows-strings 0.5.1",
+ ]
+ 
+ [[package]]
+@@ -3589,11 +3635,22 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
+ dependencies = [
+- "windows-core",
++ "windows-core 0.62.2",
+  "windows-link 0.2.1",
+  "windows-threading",
+ ]
+ 
++[[package]]
++name = "windows-implement"
++version = "0.58.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2bbd5b46c938e506ecbce286b6628a02171d56153ba733b6c741fc627ec9579b"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "windows-implement"
+ version = "0.60.2"
+@@ -3605,6 +3662,17 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "windows-interface"
++version = "0.58.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "053c4c462dc91d3b1504c6fe5a726dd15e216ba718e84a0e46a88fbe5ded3515"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "windows-interface"
+ version = "0.59.3"
+@@ -3640,10 +3708,19 @@ version = "0.3.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
+ dependencies = [
+- "windows-core",
++ "windows-core 0.62.2",
+  "windows-link 0.2.1",
+ ]
+ 
++[[package]]
++name = "windows-result"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1d1043d8214f791817bab27572aaa8af63732e11bf84aa21a45a78d6c317ae0e"
++dependencies = [
++ "windows-targets",
++]
++
+ [[package]]
+ name = "windows-result"
+ version = "0.4.1"
+@@ -3653,6 +3730,16 @@ dependencies = [
+  "windows-link 0.2.1",
+ ]
+ 
++[[package]]
++name = "windows-strings"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4cd9b125c486025df0eabcb585e62173c6c9eddcec5d117d3b6e8c30e2ee4d10"
++dependencies = [
++ "windows-result 0.2.0",
++ "windows-targets",
++]
++
+ [[package]]
+ name = "windows-strings"
+ version = "0.5.1"
+@@ -3847,8 +3934,8 @@ name = "winrust-common"
+ version = "0.1.0"
+ dependencies = [
+  "miniz_oxide 0.9.1",
+- "windows",
+- "windows-core",
++ "windows 0.62.2",
++ "windows-core 0.62.2",
+  "windows-sys 0.61.2",
+ ]
+ 
+@@ -3865,11 +3952,24 @@ name = "wintools"
+ version = "0.1.0"
+ dependencies = [
+  "embed-resource",
+- "windows",
++ "windows 0.62.2",
+  "windows-sys 0.61.2",
+  "winrust-common",
+ ]
+ 
++[[package]]
++name = "winvd"
++version = "0.0.49"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "58dbc69a306f6dc37e2b845aba89d5641848ffe73f5b23f0aae6a56a916b77b3"
++dependencies = [
++ "macro_rules_attribute",
++ "windows 0.58.0",
++ "windows-core 0.58.0",
++ "windows-implement 0.58.0",
++ "windows-interface 0.58.0",
++]
++
+ [[package]]
+ name = "wiztree"
+ version = "0.1.0"
+diff --git a/plugins/topbar/Cargo.toml b/plugins/topbar/Cargo.toml
+index 32aa61d..cd350e4 100644
+--- a/plugins/topbar/Cargo.toml
++++ b/plugins/topbar/Cargo.toml
+@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
+ [dependencies]
+ winrust-common = { path = "../../common", features = ["audio"] }
+ rust-glass = { path = "../../vendor/rust-glass" } # the macOS style's Liquid Glass (liquid.rs)
++winvd = "0.0.49" # direct virtual-desktop switching; system shortcut remains the fallback
+ image-webp = "0.2.5" # lossless WebP screenshots: GDI+ cannot write them
+ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Diagnostics_Debug", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_NetworkManagement_WiFi", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Shutdown", "Win32_System_SystemInformation", "Win32_System_Time", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemServices", "Win32_UI_Input_Ime"] }
+ # COM only where raw vtables would be long: master volume, .lnk targets, WMI
+diff --git a/plugins/topbar/src/run.rs b/plugins/topbar/src/run.rs
+index c6f53c6..c1b0f13 100644
+--- a/plugins/topbar/src/run.rs
++++ b/plugins/topbar/src/run.rs
+@@ -97,6 +97,9 @@ fn switch_desktop(target: usize) {
+     let Some((cur, count)) = desktops() else { return };
+     if target == cur || target >= count { return }
+     PREV_DESKTOP.store(cur, Relaxed);
++    // Prefer the virtual-desktop API so Ctrl+Win+Arrow does not wait for Explorer's shell animation.
++    // The input path remains a fallback for Windows builds where the undocumented API is unavailable.
++    if winvd::switch_desktop(target as u32).is_ok() { return; }
+     let key = if target > cur { VK_RIGHT } else { VK_LEFT };
+     let tap = |vk: u16, up: bool| {
+         let mut i: INPUT = unsafe { zeroed() };
+@@ -110,6 +113,33 @@ fn switch_desktop(target: usize) {
+     }
+ }
+ 
++/// Handles Ctrl+Win+Left/Right before Explorer sees it. This replaces the shell shortcut,
++/// while the registry/API fallback keeps the behavior available on older builds.
++unsafe fn direct_desktop_arrow(k: &KBDLLHOOKSTRUCT, w: WPARAM) -> bool {
++    let down = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
++    let arrow = match k.vkCode as u16 {
++        VK_LEFT => -1isize,
++        VK_RIGHT => 1isize,
++        _ => return false,
++    };
++    if k.flags & LLKHF_INJECTED != 0 || REMOTE_FG.load(Relaxed) {
++        return false;
++    }
++    let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
++    if !held(VK_CONTROL) || !(held(VK_LWIN) || held(VK_RWIN)) || held(VK_MENU) || held(VK_SHIFT) {
++        return false;
++    }
++    if !down {
++        if WIN_HELD.load(Relaxed) == k.vkCode { WIN_HELD.store(0, Relaxed); }
++        return true;
++    }
++    if WIN_HELD.swap(k.vkCode, Relaxed) == k.vkCode { return true; }
++    let Some((cur, count)) = desktops() else { return false };
++    let target = if arrow < 0 { cur.saturating_sub(1) } else { cur.saturating_add(1) };
++    if target >= count || target == cur { return true; }
++    std::thread::spawn(move || switch_desktop(target));
++    true
++}
+ /// The Windows "Run" box. `rundll32 shell32.dll,#61` cannot do it: ordinal 61 is RunFileDlg(hwnd, icon, dir, title,
+ /// prompt, flags) and rundll32 passes other arguments. Its own thread: the box runs a modal loop until closed.
+ pub(crate) fn run_dialog() {
+@@ -139,7 +169,10 @@ pub(crate) unsafe fn run_box() {
+ /// Win key on its own opens our Start. Runs on its own thread so a busy bar can never stall the system keyboard.
+ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+     // With Explorer running, leave system shortcuts and the Start key to Windows.
+-    if EXPLORER_UP.load(Relaxed) { return CallNextHookEx(null_mut(), n, w, l); }
++    if EXPLORER_UP.load(Relaxed) {
++        if n >= 0 && direct_desktop_arrow(&*(l as *const KBDLLHOOKSTRUCT), w) { return 1; }
++        return CallNextHookEx(null_mut(), n, w, l);
++    }
+     if n >= 0 {
+         let k = &*(l as *const KBDLLHOOKSTRUCT);
+         let down0 = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;

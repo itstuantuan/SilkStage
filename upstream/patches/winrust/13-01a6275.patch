@@ -1,0 +1,73 @@
+diff --git a/plugins/topbar/src/island/personal/player.rs b/plugins/topbar/src/island/personal/player.rs
+index 7fb74de..0501126 100644
+--- a/plugins/topbar/src/island/personal/player.rs
++++ b/plugins/topbar/src/island/personal/player.rs
+@@ -114,7 +114,10 @@ pub(in crate::island) unsafe fn paint(
+         motion::wave(dc, w - sc(31), mid, phase, accent, m.playing);
+     } else {
+         let shift = sc(8) - ((1. - progress) * sc(8) as f32) as i32;
+-        let top = sc(7) + shift;
++        // Balance visible ink, not the empty box formerly occupied by a 40-DIP control.
++        let label_only = m.session.is_none();
++        let top = sc(if label_only { 7 } else { 10 }) + shift;
++        let (line_y, rail_y) = if label_only { (75, 101) } else { (70, 86) };
+         badge(dc, m, sc(21), top, sc(36), fonts, accent);
+         SelectObject(dc, fonts.title);
+         text(
+@@ -151,7 +154,7 @@ pub(in crate::island) unsafe fn paint(
+             motion::label(
+                 dc,
+                 &lyric.text,
+-                rect(20, 55, 20, 81),
++                rect(20, line_y - 13, 20, line_y + 13),
+                 ink,
+                 dim,
+                 Some(&lyric),
+@@ -164,10 +167,16 @@ pub(in crate::island) unsafe fn paint(
+                 Source::Netease => "网易云音乐",
+                 _ => "媒体播放",
+             };
+-            text(dc, source, rect(20, 55, 20, 81), dim, DT_CENTER);
++            text(
++                dc,
++                source,
++                rect(20, line_y - 13, 20, line_y + 13),
++                dim,
++                DT_CENTER,
++            );
+         }
+         if track.total > 0 {
+-            let rail = rect(24, 85, 24, 88);
++            let rail = rect(24, rail_y, 24, rail_y + 3);
+             round_fill(dc, rail, mix(ink, pal().bg, 0.83), sc(3) as f32);
+             let len = ((rail.right - rail.left) as f64 * pos as f64 / track.total as f64) as i32;
+             if len > 0 {
+@@ -183,7 +192,7 @@ pub(in crate::island) unsafe fn paint(
+             }
+         }
+         if h >= sc(148) {
+-            let cy = h - sc(38);
++            let cy = h - sc(if label_only { 22 } else { 38 });
+             SelectObject(dc, fonts.small);
+             if track.total > 0 {
+                 text(
+@@ -212,7 +221,18 @@ pub(in crate::island) unsafe fn paint(
+                 );
+             }
+             if m.session.is_none() {
+-                text(dc, "网易云音乐", rect(80, 102, 80, 126), dim, DT_CENTER);
++                text(
++                    dc,
++                    "网易云音乐",
++                    RECT {
++                        left: sc(80),
++                        right: w - sc(80),
++                        top: cy - sc(11),
++                        bottom: cy + sc(11),
++                    },
++                    dim,
++                    DT_CENTER,
++                );
+             } else {
+                 SelectObject(dc, fonts.glyph);
+                 for (i, r) in media_buttons(w, h).into_iter().enumerate() {

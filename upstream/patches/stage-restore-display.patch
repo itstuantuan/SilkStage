@@ -1,0 +1,384 @@
+diff --git a/stage_mgr_go/internal/app/app.go b/stage_mgr_go/internal/app/app.go
+index b33f09f..3ea704c 100644
+--- a/stage_mgr_go/internal/app/app.go
++++ b/stage_mgr_go/internal/app/app.go
+@@ -292,6 +292,7 @@ func Start(o Options) *App {
+ 	// Windows a crashed run left off the desktop come back first.
+ 	logToFile(o.DataDir)
+ 	a.park.Logf = debugf
++	a.park.Manages = a.managesHome
+ 	a.park.Recover()
+ 	watchMainThread(o.DataDir)
+ 	a.setUpTray()
+@@ -607,6 +608,45 @@ func (a *App) displaysChanged() {
+ 	a.refresh()
+ }
+ 
++// Unknown displays cannot accept new parks. If the topology is changing,
++// returning a window to the nearest available screen is safer than losing it.
++func (a *App) managesHome(home winapi.Rect) bool {
++	d := a.displayByHandle(winapi.MonitorFromRect(home))
++	return d != nil && a.managed(d)
++}
++
++// parkOn revalidates a capture without relying on a possibly stale DWM
++// frame. For hosted apps compare the host process, not the child app.
++func (a *App) parkOn(d *display, w catalog.Window) bool {
++	if d == nil || !a.live(d) || a.park.IsParked(w.HWND) || !winapi.IsWindowVisible(w.HWND) {
++		return false
++	}
++	if pid, _ := winapi.ProcessID(w.HWND); pid == 0 || pid != w.HostPID {
++		return false
++	}
++	if winapi.MonitorFromRect(winapi.WindowRect(w.HWND)) != d.mon.Handle {
++		return false
++	}
++	return a.park.Park(w.HWND)
++}
++
++type pendingPark struct {
++	d *display
++	w catalog.Window
++}
++
++func (a *App) finishCapture(pending []pendingPark) {
++	if !a.settings.HideInactive || a.quitting || a.busy() || a.peek != 0 || a.drag != nil || len(a.minimizing) != 0 {
++		return
++	}
++	fg := catalog.RootOwner(winapi.Foreground())
++	for _, p := range pending {
++		if p.w.HWND != fg && !p.d.model.OnStage(p.w.App) {
++			a.parkOn(p.d, p.w)
++		}
++	}
++}
++
+ // initStage puts on each display's stage the app the user is in, or the
+ // front-most app showing there, and parks the others.
+ func (a *App) initStage() {
+@@ -614,6 +654,7 @@ func (a *App) initStage() {
+ 	now := time.Now()
+ 	fg := catalog.RootOwner(winapi.Foreground())
+ 	var leaving []winapi.HWND
++	var pending []pendingPark
+ 	for _, d := range a.displays {
+ 		if !a.managed(d) {
+ 			continue
+@@ -642,6 +683,7 @@ func (a *App) initStage() {
+ 				for _, w := range g.windows {
+ 					if !a.hidden(w) {
+ 						leaving = append(leaving, w.HWND)
++						pending = append(pending, pendingPark{d, w})
+ 					}
+ 				}
+ 			}
+@@ -656,9 +698,7 @@ func (a *App) initStage() {
+ 		}
+ 	}
+ 	a.media.capture(leaving, false, 1500*time.Millisecond, func() {
+-		for _, h := range leaving {
+-			a.park.Park(h)
+-		}
++		a.finishCapture(pending)
+ 		a.ready = true
+ 		a.refresh()
+ 		a.media.capture(rest, false, 5*time.Second, a.redraw)
+@@ -695,6 +735,7 @@ func (a *App) refresh() {
+ 	// used to reset the retry budget on every periodic refresh.
+ 	a.correctBackground(a.windows)
+ 	a.reparkEscaped()
++	a.park.ReleaseUnmanaged()
+ 	a.windows = a.cat.Windows()
+ 	if a.recoverMissedSwitch() {
+ 		return
+@@ -904,6 +945,7 @@ func (a *App) parkStrays(d *display, groups []*group, now time.Time) {
+ 		return
+ 	}
+ 	var strays []winapi.HWND
++	var pending []pendingPark
+ 	for _, g := range groups {
+ 		if d.model.OnStage(g.app) {
+ 			continue
+@@ -911,6 +953,7 @@ func (a *App) parkStrays(d *display, groups []*group, now time.Time) {
+ 		for _, w := range g.windows {
+ 			if !a.hidden(w) && !w.Foreground && now.Sub(a.seen[w.HWND]) > 1500*time.Millisecond {
+ 				strays = append(strays, w.HWND)
++				pending = append(pending, pendingPark{d, w})
+ 			}
+ 		}
+ 	}
+@@ -918,11 +961,7 @@ func (a *App) parkStrays(d *display, groups []*group, now time.Time) {
+ 		return
+ 	}
+ 	a.media.capture(strays, false, time.Second, func() {
+-		for _, h := range strays {
+-			if fg := catalog.RootOwner(winapi.Foreground()); fg != h {
+-				a.park.Park(h)
+-			}
+-		}
++		a.finishCapture(pending)
+ 		a.refreshSoon()
+ 	})
+ }
+@@ -930,15 +969,15 @@ func (a *App) parkStrays(d *display, groups []*group, now time.Time) {
+ // reparkEscaped parks again the windows that came back onto the desktop
+ // while their app was off the stage.
+ func (a *App) reparkEscaped() {
+-	fg := winapi.Foreground()
++	fg := catalog.RootOwner(winapi.Foreground())
+ 	for _, h := range a.park.CollectEscaped() {
+ 		i := slices.IndexFunc(a.windows, func(w catalog.Window) bool { return w.HWND == h })
+ 		if i < 0 || h == fg || !a.settings.HideInactive {
+ 			continue
+ 		}
+ 		w := a.windows[i]
+-		if d := a.displayOf(w); d != nil && a.managed(d) && !d.model.OnStage(w.App) {
+-			a.park.Park(h)
++		if d := a.displayByHandle(winapi.MonitorFromRect(winapi.WindowRect(h))); d != nil && a.managed(d) && !d.model.OnStage(w.App) {
++			a.parkOn(d, w)
+ 		}
+ 	}
+ }
+diff --git a/stage_mgr_go/internal/app/events.go b/stage_mgr_go/internal/app/events.go
+index a6ff534..ab80baa 100644
+--- a/stage_mgr_go/internal/app/events.go
++++ b/stage_mgr_go/internal/app/events.go
+@@ -672,6 +672,11 @@ func (a *App) settleForeground() {
+ 		return
+ 	}
+ 	root := catalog.RootOwner(h)
++	if a.park.IsParked(root) && a.park.ReleaseUnmanaged() && !a.park.IsParked(root) {
++		a.fg.h = 0
++		a.refreshSoon()
++		return
++	}
+ 	a.windows = a.cat.Windows()
+ 	w, ok := a.listed(root)
+ 	if !ok {
+diff --git a/stage_mgr_go/internal/app/overview.go b/stage_mgr_go/internal/app/overview.go
+index c50535b..8ec4438 100644
+--- a/stage_mgr_go/internal/app/overview.go
++++ b/stage_mgr_go/internal/app/overview.go
+@@ -501,7 +501,7 @@ func (o *overview) takeOff() {
+ 	}
+ 	for _, t := range o.tiles {
+ 		if t.parks {
+-			a.park.Park(t.w.HWND)
++			a.parkOn(d, t.w)
+ 		}
+ 	}
+ 	d.inOverview = true
+diff --git a/stage_mgr_go/internal/app/switch.go b/stage_mgr_go/internal/app/switch.go
+index 3493123..94c7bf5 100644
+--- a/stage_mgr_go/internal/app/switch.go
++++ b/stage_mgr_go/internal/app/switch.go
+@@ -252,7 +252,9 @@ func (h *handover) takeOff() {
+ 		return
+ 	}
+ 	for _, w := range h.departing {
+-		h.a.park.Park(w.HWND)
++		if !h.a.parkOn(h.d, w) && !h.a.park.IsParked(w.HWND) {
++			continue
++		}
+ 		// A window dragged into the strip comes back where the drag began.
+ 		if r, ok := h.homes[w.HWND]; ok {
+ 			h.a.park.Rehome(w.HWND, r)
+diff --git a/stage_mgr_go/internal/catalog/catalog.go b/stage_mgr_go/internal/catalog/catalog.go
+index 25bd1ff..da30cd4 100644
+--- a/stage_mgr_go/internal/catalog/catalog.go
++++ b/stage_mgr_go/internal/catalog/catalog.go
+@@ -25,6 +25,7 @@ type Window struct {
+ 	Program string
+ 	Exe     string
+ 	PID     uint32
++	HostPID uint32 // process owning HWND, distinct from a hosted UWP app
+ 	// Rect is the window rectangle, invisible resize borders included,
+ 	// and Frame the visible frame DWM draws.
+ 	Rect, Frame winapi.Rect
+@@ -214,7 +215,7 @@ func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, bool) {
+ 	if title == "" {
+ 		return Window{}, false
+ 	}
+-	w := Window{HWND: h, Title: title, Foreground: h == fg}
++	w := Window{HWND: h, HostPID: pid, Title: title, Foreground: h == fg}
+ 	if !parkedHome.Empty() {
+ 		w.Rect, w.Frame = parkedHome, parkedHome
+ 	} else {
+diff --git a/stage_mgr_go/internal/parking/display_test.go b/stage_mgr_go/internal/parking/display_test.go
+new file mode 100644
+index 0000000..17641b6
+--- /dev/null
++++ b/stage_mgr_go/internal/parking/display_test.go
+@@ -0,0 +1,81 @@
++//go:build windows
++
++package parking
++
++import (
++	"runtime"
++	"testing"
++
++	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
++)
++
++func TestDisplayChangeWhileCapturing(t *testing.T) {
++	runtime.LockOSThread()
++	defer runtime.UnlockOSThread()
++	s := New(t.TempDir())
++	h := hiddenWindow(t)
++	defer destroyWindow(h)
++	old := winapi.WindowRect(h)
++	// Simulate a capture on the managed side and a snap to the other side
++	// before the callback. Use real HWNDs even on single-monitor builders.
++	s.Manages = func(r winapi.Rect) bool { return r.Left < 350 }
++	winapi.Move(h, 400, old.Top)
++	snap := winapi.WindowRect(h)
++	if snap.Left != 400 || s.Park(h) || s.IsParked(h) || winapi.WindowRect(h) != snap {
++		t.Fatal("stale capture took window from disabled display")
++	}
++	winapi.Move(h, old.Left, old.Top)
++	if !s.Park(h) {
++		t.Fatal("managed park refused")
++	}
++	s.Rehome(h, snap)
++	if r, _ := s.Home(h); r != old {
++		t.Fatal("rehome into disabled display")
++	}
++	s.Unpark(h)
++	if winapi.WindowRect(h) != old {
++		t.Fatal("normal return failed")
++	}
++}
++
++func TestReleaseUnmanaged(t *testing.T) {
++	runtime.LockOSThread()
++	defer runtime.UnlockOSThread()
++	s := New(t.TempDir())
++	h, other := hiddenWindow(t), hiddenWindow(t)
++	defer destroyWindow(h)
++	defer destroyWindow(other)
++	winapi.Move(h, 400, 100)
++	home := winapi.WindowRect(h)
++	fg := winapi.Foreground()
++	if !s.Park(h) || !s.Park(other) || winapi.OnAnyMonitor(winapi.WindowRect(h)) {
++		t.Fatal("setup")
++	}
++	defer s.RestoreAll()
++	s.Manages = func(r winapi.Rect) bool { return r.Left < 350 }
++	if !s.ReleaseUnmanaged() || s.IsParked(h) || winapi.WindowRect(h) != home || winapi.Foreground() != fg {
++		t.Fatal("wrong return position or focus")
++	}
++	if !s.IsParked(other) || s.ReleaseUnmanaged() || winapi.OnAnyMonitor(winapi.WindowRect(other)) {
++		t.Fatal("managed window changed")
++	}
++	entries, err := readJournal(s.journal)
++	if err != nil || len(entries) != 1 || entries[0].Handle != uint64(other) {
++		t.Fatal("unexpected journal", err)
++	}
++}
++
++func TestReleaseSkipsReusedHandle(t *testing.T) {
++	runtime.LockOSThread()
++	defer runtime.UnlockOSThread()
++	s := New(t.TempDir())
++	h := hiddenWindow(t)
++	defer destroyWindow(h)
++	before := winapi.WindowRect(h)
++	pid, _ := winapi.ProcessID(h)
++	s.parked[h] = parked{pid: pid + 1, Home: before.Offset(200, 0)}
++	s.Manages = func(winapi.Rect) bool { return false }
++	if !s.ReleaseUnmanaged() || s.IsParked(h) || winapi.WindowRect(h) != before {
++		t.Fatal("moved a new owner's window")
++	}
++}
+diff --git a/stage_mgr_go/internal/parking/parking.go b/stage_mgr_go/internal/parking/parking.go
+index 5d2ba6e..694739b 100644
+--- a/stage_mgr_go/internal/parking/parking.go
++++ b/stage_mgr_go/internal/parking/parking.go
+@@ -58,6 +58,7 @@ const (
+ )
+ 
+ type parked struct {
++	pid         uint32       // owner process of this HWND, including ApplicationFrameHost
+ 	Home        winapi.Rect  // the window rectangle it had on the desktop
+ 	Spot        winapi.Point // where it waits
+ 	Owner       winapi.HWND  // the window it went with, for a dialog
+@@ -69,6 +70,9 @@ type parked struct {
+ 
+ // Service parks and unparks windows. Use it from one goroutine.
+ type Service struct {
++	// Manages checks the actual home at the moment of the move. A capture,
++	// drag or display change can invalidate the earlier catalog snapshot.
++	Manages func(winapi.Rect) bool
+ 	parked  map[winapi.HWND]parked
+ 	journal string
+ 	lifted  map[winapi.HWND]bool // parked windows home for a moment, see Lift
+@@ -147,6 +151,31 @@ func (s *Service) Park(h winapi.HWND) bool {
+ 	return true
+ }
+ 
++// ReleaseUnmanaged also works when there is no strip to close and the
++// catalog has not yet listed a newly activated window. Preserve z-order,
++// including the foreground app, and keep ordinary minimized windows minimized.
++func (s *Service) ReleaseUnmanaged() bool {
++	if s.closed || s.Manages == nil {
++		return false
++	}
++	changed := false
++	for h, p := range s.parked {
++		if p.Owner != 0 || s.lifted[h] || s.Manages(p.Home) {
++			continue
++		}
++		if pid, _ := winapi.ProcessID(h); pid == 0 || pid != p.pid {
++			delete(s.parked, h)
++		} else {
++			s.unpark(h)
++		}
++		changed = true
++	}
++	if changed {
++		s.save()
++	}
++	return changed
++}
++
+ // Unpark brings windows and their parked dialogs home, above other
+ // windows, the first in front.
+ func (s *Service) Unpark(hs ...winapi.HWND) { s.UnparkUnder(0, hs...) }
+@@ -179,7 +208,9 @@ func (s *Service) unpark(h winapi.HWND) bool {
+ 	}
+ 	homes := s.homes(h)
+ 	for w, p := range homes {
+-		s.returnWindow(w, p)
++		if pid, _ := winapi.ProcessID(w); pid != 0 && pid == s.parked[w].pid {
++			s.returnWindow(w, p)
++		}
+ 		delete(s.parked, w)
+ 	}
+ 	// A dialog opened while its owner was parked was placed next to the
+@@ -401,6 +432,9 @@ func (s *Service) Rehome(h winapi.HWND, home winapi.Rect) {
+ 		return
+ 	}
+ 	home = onDesktop(home)
++	if s.Manages != nil && !s.Manages(home) {
++		return
++	}
+ 	dx, dy := home.Left-p.Home.Left, home.Top-p.Home.Top
+ 	var sx, sy int32
+ 	if winapi.MonitorFromRect(home) != winapi.MonitorFromRect(p.Home) {
+@@ -755,10 +789,14 @@ func (s *Service) parkOne(h, owner winapi.HWND, place func(r winapi.Rect) (home
+ 		return false
+ 	}
+ 	home, spot := place(r)
++	pid, _ := winapi.ProcessID(h)
++	if pid == 0 || (owner == 0 && s.Manages != nil && !s.Manages(home)) {
++		return false
++	}
+ 	if !move(h, spot) {
+ 		return false
+ 	}
+-	s.parked[h] = parked{Home: home, Spot: spot, Owner: owner, At: time.Now()}
++	s.parked[h] = parked{pid: pid, Home: home, Spot: spot, Owner: owner, At: time.Now()}
+ 	s.logf("park %x %q from %v home %v spot %v owner %x", h, winapi.Title(h), r, home, spot, owner)
+ 	return true
+ }

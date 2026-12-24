@@ -1,0 +1,3 @@
+模板 1	dock	40	
+云白胶囊	dock	68	bg=F6F9FD;line=D5DEE9;hover=E6EFFB;active=D6E7FF;accent=075FC4;text=162339;dim=50627B;
+夜色胶囊	dock	62	

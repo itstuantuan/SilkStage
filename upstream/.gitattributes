@@ -1,0 +1,4 @@
+*.patch -text
+*.cs text eol=lf
+*.ps1 text eol=lf
+*.nsi text eol=lf

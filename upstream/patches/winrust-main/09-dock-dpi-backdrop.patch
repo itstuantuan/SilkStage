@@ -1,0 +1,267 @@
+diff --git a/plugins/topbar/src/dock_scene.rs b/plugins/topbar/src/dock_scene.rs
+new file mode 100644
+index 0000000..e89f142
+--- /dev/null
++++ b/plugins/topbar/src/dock_scene.rs
+@@ -0,0 +1,115 @@
++//! Dock geometry and background invalidation on the primary display.
++use super::*;
++use windows_sys::Win32::UI::HiDpi::*;
++
++pub(super) const EARLY: usize = 45;
++pub(super) const SETTLED: usize = 46;
++pub(super) const RESCALE: usize = 47;
++thread_local! {
++    static QUEUED: Cell<bool> = const {Cell::new(false)};
++    static LAST: Cell<u64> = const {Cell::new(0)};
++    static UNDER: Cell<[isize; 5]> = const {Cell::new([0; 5])};
++}
++
++pub(super) unsafe fn native_pixels() {
++    // Before COM, any helper window, and the shortcut/icon caches.
++    if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
++        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
++    }
++}
++
++fn factor(dpi:u32)->Option<f32>{
++    (72..=768).contains(&dpi).then_some(dpi as f32/96.)
++}
++
++pub(super) unsafe fn primary_scale() -> f32 {
++    let mut x = 0;
++    let mut y = 0;
++    let primary = MonitorFromPoint(POINT{x:0,y:0},MONITOR_DEFAULTTOPRIMARY);
++    GetDpiForMonitor(primary,MDT_EFFECTIVE_DPI,&mut x,&mut y);
++    factor(x).unwrap_or_else(|| factor(GetDpiForSystem()).unwrap_or(1.))
++}
++
++pub(super) unsafe fn rescale(bar: HWND) {
++    KillTimer(bar,RESCALE);
++    let scale=primary_scale();
++    if SCALE.replace(scale) == scale {return}
++    menubar::visibility(true);
++    liquid::forget(bar);
++    reload_icons();
++    relook(true);
++    island::wake();
++}
++
++fn early_delay(now:u64,last:u64)->u32 {
++    105u64.saturating_sub(now.saturating_sub(last)).max(32) as u32
++}
++
++// Keep the leading update during bursts. The trailing update samples after the
++// compositor and Stage Manager have finished moving the old window away.
++pub(super) unsafe fn changed(bar:HWND) {
++    if bar.is_null() || !dock_glass::enabled() || IsWindowVisible(bar)==0 {return}
++    if !QUEUED.get() {
++        QUEUED.set(SetTimer(bar,EARLY,early_delay(now_ms(),LAST.get()),None)!=0);
++    }
++    SetTimer(bar,SETTLED,290,None);
++}
++
++pub(super) unsafe fn refresh(bar:HWND,timer:usize) {
++    KillTimer(bar,timer);
++    if timer==EARLY {QUEUED.set(false);}
++    if !dock_glass::enabled() || IsWindowVisible(bar)==0 || bar_off()!=0 || FULLSCREEN.load(Relaxed) {return}
++    LAST.set(now_ms());
++    if let Some(ids)=under_windows(bar) {UNDER.set(ids);}
++    liquid::refresh(bar);
++    InvalidateRect(bar,null(),0);
++    liquid::note(if timer==EARLY {"dock-early"} else {"dock-settled"});
++}
++
++// Stage Manager also moves *background* windows without a focus change.
++// Check window identities just outside the Dock on the existing visibility tick.
++// No pixel readback, global location hook or new idle timer.
++pub(super) unsafe fn check_under(bar:HWND) {
++    if !dock_glass::enabled() || IsWindowVisible(bar)==0 || bar_off()!=0 || FULLSCREEN.load(Relaxed) || menubar::visible() || fly::any_open() {return}
++    if let Some(sample)=under_windows(bar) {
++        if UNDER.replace(sample)!=sample {changed(bar);}
++    }
++}
++
++unsafe fn under_windows(bar: HWND)->Option<[isize;5]> {
++    let mut r=RECT::default();
++    if GetWindowRect(bar,&mut r)==0 {return None}
++    let y=if at_top(){r.bottom+1}else{r.top-1};
++    let mut sample=[0isize;5];
++    for (i,k) in sample.iter_mut().enumerate() {
++        let x=r.left+(r.right-r.left)*(2*i as i32+1)/10;
++        let h=WindowFromPoint(POINT{x,y});
++        *k=GetAncestor(h,GA_ROOT) as isize;
++    }
++    Some(sample)
++}
++
++pub(super) fn keep_ink(from:&mut [u32],last:&[u32],old:&[u32],frame:&[u32],glass:&[u32]){
++    for i in 0..frame.len() {
++        if old[i]!=last[i] || glass[i]!=frame[i] {
++            from[i]=frame[i];
++        }
++    }
++}
++
++#[test]
++fn icons_do_not_trail_the_backdrop() {
++    let mut from=[1,2,3,4];
++    keep_ink(&mut from,&[1,2,3,4],&[1,0,0,4],&[5,6,7,8],&[5,6,0,0]);
++    assert_eq!(from,[1,6,7,8]);
++}
++
++#[test]
++fn display_scales_and_burst_delay() {
++    assert_eq!(factor(144),Some(1.5));
++    assert_eq!(factor(96),Some(1.0));
++    assert_eq!(factor(0),None);
++    assert_eq!(early_delay(1500,500),32);
++    assert_eq!(early_delay(1510,1500),95);
++}
++
+diff --git a/plugins/topbar/src/events.rs b/plugins/topbar/src/events.rs
+index 6a410be..326ff6f 100644
+--- a/plugins/topbar/src/events.rs
++++ b/plugins/topbar/src/events.rs
+@@ -80,6 +80,10 @@ pub(super) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
+         0x800C => (uncombine() && known()) || (!known() && top()),            // title set: update labels or add a newly titled window
+         _ => top() || known(),       // created, shown, hidden, cloaked, uncloaked, minimized, restored
+     };
++    if relevant && (matches!(ev, 0x0003 | 0x0016 | 0x0017 | 0x8017 | 0x8018)
++        || (matches!(ev,0x8001..=0x8003) && (known() || w==GetForegroundWindow()))) {
++        dock_scene::changed(bar);
++    }
+     if relevant && !WIN_DIRTY.replace(true) {
+         SetTimer(bar, 8, 30, None);
+     }
+diff --git a/plugins/topbar/src/liquid.rs b/plugins/topbar/src/liquid.rs
+index acd2739..a6de610 100644
+--- a/plugins/topbar/src/liquid.rs
++++ b/plugins/topbar/src/liquid.rs
+@@ -279,7 +279,9 @@ unsafe fn fade_frame(hwnd: HWND, frame: &mut [u32], w: i32, h: i32, lean: bool)
+             e.fade = None;
+         } else if was.len() == frame.len() && e.baked.len() == frame.len() {
+             // new glass under this frame: from what is on screen now
+-            let from = match &e.fade {
++            let capsule = e.key.mat == Mat::Capsule as u8;
++            let duration = if capsule { 96 } else { crate::fade::length_ms(look) };
++            let mut from = match &e.fade {
+                 Some(f) => {
+                     let mut shown = vec![0; frame.len()];
+                     crate::fade::mix(&f.from, &e.last, &mut shown, f.k());
+@@ -287,10 +289,15 @@ unsafe fn fade_frame(hwnd: HWND, frame: &mut [u32], w: i32, h: i32, lean: bool)
+                 }
+                 None => crate::fade::begin(&e.last, &e.last, &was, &e.baked, frame),
+             };
++            if capsule {
++                // Never crossfade two icon rows after a relayout. Blend only
++                // pixels which were bare glass and still are bare glass.
++                crate::dock_scene::keep_ink(&mut from, &e.last, &was, frame, &e.baked);
++            }
+             if from[..] == frame[..] {
+                 e.fade = None;
+             } else if let Some(f) = &mut e.fade {
+-                (f.from, f.t0, f.ms) = (from, std::time::Instant::now(), crate::fade::length_ms(look));
++                (f.from, f.t0, f.ms) = (from, std::time::Instant::now(), duration);
+             } else {
+                 let screen = GetDC(null_mut());
+                 let dc = CreateCompatibleDC(screen);
+@@ -300,7 +307,7 @@ unsafe fn fade_frame(hwnd: HWND, frame: &mut [u32], w: i32, h: i32, lean: bool)
+                     DeleteDC(dc);
+                 } else {
+                     SelectObject(dc, bmp);
+-                    e.fade = Some(Fade { from, t0: std::time::Instant::now(), ms: crate::fade::length_ms(look), w, h, dc, bmp, bits });
++                    e.fade = Some(Fade { from, t0: std::time::Instant::now(), ms: duration, w, h, dc, bmp, bits });
+                     SetTimer(hwnd, FADE_TIMER, FADE_STEP_MS, Some(fade_step));
+                 }
+             }
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index a953836..9c179d0 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -53,6 +53,7 @@ mod rem; // reminders of the calendar
+ mod shelf; // the notch a dock that got out of the way leaves at the bottom edge
+ mod custom_island;
+ mod menubar;
++mod dock_scene;
+ mod music_menu;
+ mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
+ mod dock_glass;
+@@ -813,6 +814,9 @@ unsafe fn appbar_new(hwnd: HWND) {
+ }
+ 
+ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
++    if msg == WM_THEMECHANGED || msg == WM_SYSCOLORCHANGE || (msg == WM_SETTINGCHANGE && wp == 0) {
++        dock_scene::changed(hwnd);
++    }
+     if msg == WM_SETTINGCHANGE { clear_clock_date(); } // regional formats can change during the day
+     if msg == WM_NCHITTEST && dock() {
+         let mut r: RECT = zeroed();
+@@ -919,7 +923,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+                 hide_tip(hwnd);
+             }
+         }
+-        WM_TIMER if wp == 3 => fs_update(hwnd),
++        WM_TIMER if wp == 3 => {
++            fs_update(hwnd);
++            dock_scene::check_under(hwnd);
++        }
++        WM_TIMER if matches!(wp,dock_scene::EARLY | dock_scene::SETTLED) => dock_scene::refresh(hwnd,wp),
++        WM_TIMER if wp == dock_scene::RESCALE => dock_scene::rescale(hwnd),
+         WM_TIMER if wp == 44 => edge_watch(hwnd),
+         WM_TIMER if wp == 7 => {
+             KillTimer(hwnd, 7);
+@@ -1132,7 +1141,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+                 place(hwnd);
+             }
+         }
++        WM_DPICHANGED => {
++            // Place the Dock against the new primary work area, not a scaled
++            // copy of the previous display's fixed horizontal coordinates.
++            SetTimer(hwnd,dock_scene::RESCALE,30,None);
++        }
+         WM_DISPLAYCHANGE => {
++            SetTimer(hwnd,dock_scene::RESCALE,30,None);
+             liquid::refresh(hwnd);
+             reset_drift_gate();
+             DISPLAY_AT.set(now_ms());
+@@ -1140,6 +1155,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+         }
+         // the wallpaper changed: the glass shows the new one (a moment later, once it is on screen)
+         WM_SETTINGCHANGE if wp == 0x14 && (mac_dock() || dock_glass::enabled()) => {
++            dock_scene::changed(hwnd);
+             SetTimer(hwnd, 43, 700, None);
+         }
+         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
+@@ -1167,6 +1183,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+ 
+ fn main() {
+     unsafe {
++        dock_scene::native_pixels();
+         if std::env::args().any(|a| a == "--restore") {
+             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
+             forget_taskbar_state();
+@@ -1264,10 +1281,7 @@ fn main() {
+         winrust_common::style::load_private_fonts(); // Inter for the macOS style, when it ships next to the exe
+         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
+-        SetProcessDPIAware();
+-        let dc = GetDC(null_mut());
+-        SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
+-        ReleaseDC(null_mut(), dc);
++        SCALE.set(dock_scene::primary_scale());
+         thread::spawn(fly::load_apps); // overlap the shortcut scan with reading tray preferences and pins
+         // our own list once the user moved an icon; before that, what Windows 11 shows on its taskbar
+         SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()).or_else(windows_promoted));
+diff --git a/plugins/topbar/src/snap.rs b/plugins/topbar/src/snap.rs
+index 9226274..ce1886c 100644
+--- a/plugins/topbar/src/snap.rs
++++ b/plugins/topbar/src/snap.rs
+@@ -15,6 +15,7 @@ pub(super) unsafe extern "system" fn snap_proc(_: windows_sys::Win32::UI::Access
+     if id != 0 || w.is_null() {
+         return;
+     }
++    if ev == 0x000B { dock_scene::changed(BAR.load(Relaxed) as HWND); }
+     drag_watch(ev == 0x000A);
+     if ev == 0x000A {
+         // the drag starts: its size, so that the end can tell a move (magnet) from a resize (left alone)

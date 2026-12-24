@@ -1,0 +1,88 @@
+diff --git a/stage_mgr_go/internal/parking/dialog_test.go b/stage_mgr_go/internal/parking/dialog_test.go
+new file mode 100644
+index 0000000..81a5356
+--- /dev/null
++++ b/stage_mgr_go/internal/parking/dialog_test.go
+@@ -0,0 +1,21 @@
++//go:build windows
++
++package parking
++
++import (
++	"testing"
++
++	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
++)
++
++func TestDialogLandingFlags(t *testing.T) {
++	want := uint32(homeFlags&^winapi.SwpNoRedraw | winapi.SwpNoCopyBits)
++	if got := landingFlags("#32770"); got != want || got&winapi.SwpNoRedraw != 0 || got&winapi.SwpNoCopyBits == 0 {
++		t.Errorf("dialog must repaint without copying stale pixels: flags=%#x", got)
++	}
++	for _, class := range []string{"Chrome_WidgetWin_1", "ApplicationFrameWindow", "CabinetWClass", ""} {
++		if got := landingFlags(class); got != homeFlags {
++			t.Errorf("changed landing behavior for %q: %#x", class, got)
++		}
++	}
++}
+diff --git a/stage_mgr_go/internal/parking/parking.go b/stage_mgr_go/internal/parking/parking.go
+index 6cda138..cb0fc7d 100644
+--- a/stage_mgr_go/internal/parking/parking.go
++++ b/stage_mgr_go/internal/parking/parking.go
+@@ -715,9 +715,19 @@ func move(h winapi.HWND, p winapi.Point) bool {
+ 	return winapi.SetWindowPos(h, 0, p.X, p.Y, 0, 0, moveFlags)
+ }
+ 
+-// land is move for a window coming back onto the desktop (homeFlags).
++// Classic dialogs rely on background erase, often painting just their child
++// controls while parked. Let Windows discard the stale client bits and paint
++// at the actual move, even when the owning thread processes it later.
++// Keep the no-redraw path for composited windows to avoid a blank frame.
++func landingFlags(class string) uint32 {
++	if class == winapi.DialogClass {
++		return homeFlags&^winapi.SwpNoRedraw | winapi.SwpNoCopyBits
++	}
++	return homeFlags
++}
++
+ func land(h winapi.HWND, p winapi.Point) bool {
+-	return winapi.SetWindowPos(h, 0, p.X, p.Y, 0, 0, homeFlags)
++	return winapi.SetWindowPos(h, 0, p.X, p.Y, 0, 0, landingFlags(winapi.ClassName(h)))
+ }
+ 
+ // save writes the journal. Parking still works without it, only recovery
+diff --git a/stage_mgr_go/internal/winapi/window.go b/stage_mgr_go/internal/winapi/window.go
+index c3c0f71..a596864 100644
+--- a/stage_mgr_go/internal/winapi/window.go
++++ b/stage_mgr_go/internal/winapi/window.go
+@@ -62,6 +62,7 @@ const (
+ 	SwpNoOwnerZOrder  = 0x0200
+ 	SwpAsyncWindowPos = 0x4000
+ 	SwpFrameChanged   = 0x0020
++	SwpNoCopyBits     = 0x0100
+ 
+ 	HwndTop       HWND = 0
+ 	HwndTopmost   HWND = ^HWND(0)     // -1
+@@ -293,11 +294,18 @@ func ShowNoActivate(h HWND) { procShowWindowAsync.Call(uintptr(h), swShowNoActiv
+ func Hide(h HWND)           { procShowWindow.Call(uintptr(h), swHide) }
+ func Minimize(h HWND)       { procShowWindowAsync.Call(uintptr(h), swMinimize) }
+ 
+-// Redraw asks a window to repaint everything, frame and children included,
+-// without erasing what it shows first.
++// DialogClass is the standard Win32 dialog class.
++const DialogClass = "#32770"
++
++// Redraw invalidates the frame and children. Do not cancel a native
++// dialog's pending background erase during recovery or shutdown.
+ func Redraw(h HWND) {
+-	const rdwInvalidate, rdwNoErase, rdwAllChildren, rdwFrame = 0x1, 0x20, 0x80, 0x400
+-	procRedrawWindow.Call(uintptr(h), 0, 0, rdwInvalidate|rdwNoErase|rdwAllChildren|rdwFrame)
++	const rdwInvalidate, rdwErase, rdwNoErase, rdwAllChildren, rdwFrame = 0x1, 0x4, 0x20, 0x80, 0x400
++	erase := uintptr(rdwNoErase)
++	if ClassName(h) == DialogClass {
++		erase = rdwErase
++	}
++	procRedrawWindow.Call(uintptr(h), 0, 0, rdwInvalidate|erase|rdwAllChildren|rdwFrame)
+ }
+ 
+ // PaintNow has a window of this thread paint at once, if it asked to be

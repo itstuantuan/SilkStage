@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "YOLO Layer profile",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "lyrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "local_lrc": { "type": "boolean", "default": true },
+        "lrclib_lookup": { "type": "boolean", "default": false },
+        "cache_dir": { "type": "string" }
+      }
+    },
+    "tray": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "favorites": { "type": "array", "items": { "type": "string" } },
+        "show_all_on_open": { "type": "boolean", "default": true }
+      }
+    },
+    "dock": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "glass": { "type": "boolean", "default": true },
+        "animation_scale": { "type": "number", "minimum": 0.5, "maximum": 2.0 },
+        "primary_display_only": { "type": "boolean", "default": true }
+      }
+    },
+    "chrome": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profiles": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    }
+  }
+}

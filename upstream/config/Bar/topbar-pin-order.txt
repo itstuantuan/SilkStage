@@ -1,0 +1,5 @@
+Explorer.lnk
+Claude.lnk
+Chatgpt.lnk
+Herdr.lnk
+Muse.lnk

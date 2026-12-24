@@ -1,0 +1,34 @@
+diff --git a/plugins/topbar/src/tray.rs b/plugins/topbar/src/tray.rs
+index 674cb92..0cb3437 100644
+--- a/plugins/topbar/src/tray.rs
++++ b/plugins/topbar/src/tray.rs
+@@ -3,24 +3,16 @@ use super::*;
+ 
+ // Local visual overrides only. Keep the original shell callback and identity.
+ unsafe fn personal_icon(key: &str, original: HICON) -> HICON {
+-    if !matches!(key, "cindy.exe" | "yolo-panel-desktop.exe") {
++    if key != "yolo-panel-desktop.exe" {
+         return CopyIcon(original);
+     }
+     if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+         let dir = std::path::PathBuf::from(&root).join(r"WinRust\Tray");
+         let size = icon_sc(16).clamp(16, 96);
+-        if key == "cindy.exe" && dir.join("cindy-original").exists() {
+-            let exe = std::path::PathBuf::from(root).join(r"Programs\Cindy\Cindy.exe");
+-            let mut icon = null_mut();
+-            if PrivateExtractIconsW(wide(&exe.to_string_lossy()).as_ptr(), 0, size, size, &mut icon, null_mut(), 1, 0) == 1 && !icon.is_null() {
+-                return icon;
+-            }
+-        } else if key == "yolo-panel-desktop.exe" {
+-            let file = dir.join("panel.ico");
+-            let icon = LoadImageW(null_mut(), wide(&file.to_string_lossy()).as_ptr(), IMAGE_ICON, size, size, LR_LOADFROMFILE);
+-            if !icon.is_null() {
+-                return icon;
+-            }
++        let file = dir.join("panel.ico");
++        let icon = LoadImageW(null_mut(), wide(&file.to_string_lossy()).as_ptr(), IMAGE_ICON, size, size, LR_LOADFROMFILE);
++        if !icon.is_null() {
++            return icon;
+         }
+     }
+     CopyIcon(original)
