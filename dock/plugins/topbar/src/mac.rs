@@ -942,7 +942,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let act = b.wins.contains(&fg);
             let tp = press_t(k);
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
-            let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
+            let att = !act && crate::tray::dock_attention(&b.wins);
             wash(dc, tile(x, l.bw), if act { 0.13 } else { 0.0 } + lit(k, hot == k), sc(9));
             let s = (app_rest * (0.7 + 0.3 * appear(key))).round();
             let lift = hop(key, !b.wins.is_empty(), att) * sc(4) as f32;

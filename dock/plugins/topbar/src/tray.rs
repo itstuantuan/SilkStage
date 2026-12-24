@@ -118,6 +118,71 @@ pub(super) unsafe fn window_pid(h: HWND) -> u32 {
     pid
 }
 
+// A tray callback usually belongs to a hidden helper window. Match its process
+// to the visible Dock button without reading any notification contents.
+pub(super) unsafe fn dock_attention(wins:&[HWND])->bool{
+    if wins.is_empty(){return false}
+    if FLASH.with_borrow(|f|wins.iter().any(|w|f.contains(w))){return true}
+    TAPPS.with_borrow(|icons|icons.iter().filter(|t|t.pending).any(|t|{
+        let pid=window_pid(t.hwnd);
+        pid!=0 && wins.iter().any(|&w|window_pid(w)==pid)
+    }))
+}
+
+#[test]
+fn dock_attention_follows_tray_owner(){
+    unsafe{
+        let create=||CreateWindowExW(WS_EX_NOACTIVATE,wide("STATIC").as_ptr(),null(),
+            WS_POPUP,0,0,10,10,null_mut(),null_mut(),GetModuleHandleW(null()),null());
+        let owner=create();
+        let app=create();
+        assert!(!owner.is_null() && !app.is_null());
+        let mut msg=[0u8;TRAY_DATA];
+        msg[12..16].copy_from_slice(&(owner as isize as i32).to_le_bytes());
+        msg[20]=2;
+        let icon=LoadIconW(null_mut(),IDI_APPLICATION);
+        msg[28..32].copy_from_slice(&(icon as isize as i32).to_le_bytes());
+        assert!(tray_msg(&msg));
+        assert!(!dock_attention(&[app]));
+        msg[4]=1;
+        msg[20]=16;
+        msg[296]=65;
+        assert!(tray_msg(&msg));
+        assert!(dock_attention(&[app]));
+        assert!(!dock_attention(&[null_mut()]));
+        // Exercise both indicator paths on a memory surface without activating an app.
+        let dc=CreateCompatibleDC(null_mut());
+        let (bmp,bits)=mac::dib(dc,48,64);
+        let old=SelectObject(dc,bmp);
+        let scale=SCALE.replace(1.);
+        let check=|expected:bool|{
+            PatBlt(dc,0,0,48,64,BLACKNESS);
+            let alert=dock_attention(&[app]);
+            task_icon(dc,null_mut(),12,18,24,alert,&[app]);
+            if alert{attention_dot(dc,2,44,52);}
+            GdiFlush();
+            let pixels=std::slice::from_raw_parts(bits,48*64);
+            let red=pixels[13*48..26*48].iter().any(|&p|((p>>16)&255)>220 && ((p>>8)&255)<125);
+            let amber=pixels[48*48..54*48].iter().any(|&p|((p>>16)&255)>220 && ((p>>8)&255)>125);
+            assert_eq!((red,amber),(expected,expected));
+        };
+        check(true);
+        top_menu::activated(app);
+        check(false);
+        assert!(!dock_attention(&[app]));
+        msg[20]=2;
+        msg[28..32].fill(0);
+        assert!(tray_msg(&msg));
+        assert!(dock_attention(&[app]));
+        check(true);
+        SCALE.set(scale);SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);
+        msg[4]=2;
+        assert!(tray_msg(&msg));
+        assert!(!dock_attention(&[app]));
+        DestroyWindow(owner);DestroyWindow(app);
+    }
+}
+
 /// Any process may send this (the bar lets WM_COPYDATA through UIPI), so a short payload is dropped here as well as by the
 /// caller: with panic = "abort" one bad slice would end the bar (#423). Returns true when what the bar draws changed
 /// (an icon added, removed or replaced, or its visibility), so the caller repaints at once: apps flash their tray icon
