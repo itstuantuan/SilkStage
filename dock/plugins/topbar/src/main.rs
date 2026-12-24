@@ -1520,6 +1520,24 @@ mod tests {
                 task_icon(dc, null_mut(), 8, 8, size, false, &[]);
                 assert_eq!(GetPixel(dc, x, y), 0);
                 task_icon(dc, null_mut(), 8, 8, size, true, &[]);
+                if dock_glass::selected() && opt(Opt::IndicatorStyle)==0{
+                    let color=if style().light(){rgb(241,67,82)}else{rgb(255,100,108)};
+                    let diameter=match size{16=>5,24=>8,32=>11,48=>16,64=>21,_=>unreachable!()};
+                    let offset=((diameter+2)/4).min(sc(3));
+                    let right=8+size+offset;
+                    let top=8-offset;
+                    let center=right-diameter+diameter/2;
+                    let pixel=GetPixel(dc,center,top+diameter/2);
+                    // The smallest 3px inner circle has partial pixel coverage under GDI+.
+                    for shift in [0,8,16]{
+                        let delta=((pixel>>shift)&255) as i32-((color>>shift)&255) as i32;
+                        assert!(delta.abs()<=8,"size={size} pixel={pixel:x} expected={color:x}");
+                    }
+                    assert_eq!(GetPixel(dc,8+size/2,8+size/2),0);
+                    assert_eq!(GetPixel(dc,right,top+diameter/2),0);
+                    assert_eq!(GetPixel(dc,center,top-1),0);
+                    continue;
+                }
                 assert_eq!(GetPixel(dc, x, y), BAD);
                 assert_eq!(GetPixel(dc, 8 + size / 2, 8 + size / 2), 0);
                 // At 64px and 100% scale the three pixels outside the icon are the rim.

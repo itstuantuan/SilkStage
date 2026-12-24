@@ -25,7 +25,7 @@ try{
  cargo build --release --locked -p topbar
  if($LASTEXITCODE){throw 'Rust build failed'}
  if($Test){
-  cargo test --locked --release -p topbar -- silk:: custom_island:: dock_glass:: fullscreen:: native_panel dock_scene:: dock_wake:: top_menu:: an_icon_update_is_reported dock_type:: roam:: second:: workarea:: menu_header_is_only_clickable_with_an_action menu_close
+  cargo test --locked --release -p topbar -- silk:: custom_island:: dock_glass:: fullscreen:: native_panel dock_scene:: dock_wake:: top_menu:: dock_focus_only_default attention_marker_only_paints an_icon_update_is_reported dock_type:: roam:: second:: workarea:: menu_header_is_only_clickable_with_an_action menu_close
   if($LASTEXITCODE){throw 'Dock tests failed'}
  }
 }finally{Pop-Location}

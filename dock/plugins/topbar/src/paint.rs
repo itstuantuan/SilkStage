@@ -149,15 +149,17 @@ pub(super) unsafe fn task_icon(dc: HDC, icon: HICON, x: i32, y: i32, size: i32, 
     } else if let Some(n) = discord_for(wins) {
         count_badge(dc, x, y, size, &discord::label(n));
     } else if attention && size >= 6 {
-        let d = ((size * 2 + 2) / 5).max(5);
+        let clean=focus_only(dock_glass::selected(),opt(Opt::IndicatorStyle));
+        let d=if clean{((size+1)/3).max(5)}else{((size*2+2)/5).max(5)};
         let rim = (d / 8).max(1);
         // Let the dot overlap the corner slightly, within the button's side padding.
         let shift = ((d + 2) / 4).min(sc(3));
         let right = x + size + shift;
         let top = (y - shift).max(0);
         let r = RECT { left: right - d, top, right, bottom: top + d };
+        let tint=if clean{if style().light(){rgb(241,67,82)}else{rgb(255,100,108)}}else{BAD};
         fill(dc, r, pal().bg, d);
-        fill(dc, RECT { left: r.left + rim, top: r.top + rim, right: r.right - rim, bottom: r.bottom - rim }, BAD, d - 2 * rim);
+        fill(dc, RECT { left: r.left + rim, top: r.top + rim, right: r.right - rim, bottom: r.bottom - rim }, tint, d - 2 * rim);
     }
 }
 
@@ -183,6 +185,17 @@ pub(super) fn set_mark_color(exe: &str, c: Option<u32>) {
         InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
         second::invalidate();
     }
+}
+
+// On the default floating Dock the corner badge already signals attention.
+// Retain the user's explicit dot, line and hidden styles.
+fn focus_only(floating:bool,style:u32)->bool{floating && style==0}
+
+#[test]
+fn dock_focus_only_default(){
+    assert!(focus_only(true,0));
+    for style in 1..=3{assert!(!focus_only(true,style));}
+    assert!(!focus_only(false,0));
 }
 
 /// The running-app mark in the chosen style (Settings: Running app mark). `r` is the default pill, `along` the button's
@@ -655,7 +668,16 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let dy=(sc(3) as f32*lens*(1.-tp)).round() as i32;
                 let iy=(mid-isz/2-sc(2)-dy).max(sc(1));
                 task_icon(dc,ic,x+(bw-isz)/2,iy,isz,att,&b.wins);
-                if !b.wins.is_empty() {
+                if focus_only(dock_glass::selected(),opt(Opt::IndicatorStyle)) {
+                    if ta>0.04 && !b.wins.is_empty(){
+                        let width=sc(6)+(sc(8) as f32*ta).round() as i32;
+                        let left=x+(bw-width)/2;
+                        let top=bot-sc(5);
+                        let accent=mark_color(&b.wins).unwrap_or_else(||if style().light(){rgb(49,96,215)}else{rgb(132,175,255)});
+                        let color=mix(pal().bg,accent,ta);
+                        fill(dc,RECT{left,top,right:left+width,bottom:top+sc(2).max(2)},color,sc(2));
+                    }
+                } else if !b.wins.is_empty() {
                     let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                     let pw = if dock_glass::selected(){sc(4)+(sc(10) as f32*ta).round() as i32+if att{sc(3)}else{0}}else{sc(6) + (sc(12) as f32 * ta) as i32}; // the running-app pill stretches when its window is active
                     let py = bot - sc(4);
