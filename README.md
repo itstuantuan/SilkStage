@@ -6,14 +6,26 @@
 
 在侧边切换窗口组，把鼠标移到另一块屏幕的上沿或底边，Dock 和菜单栏就会跟过去。
 
+<a href="https://github.com/itstuantuan/SilkStage/releases/download/v0.1.0/SilkStage-v0.1.0-windows-x64.zip"><img src="docs/download.svg" width="295" alt="直接下载 SilkStage v0.1.0 Windows x64 便携版"></a>
+
+**v0.1.0** · 13.6 MiB · [发布说明](https://github.com/itstuantuan/SilkStage/releases/tag/v0.1.0) · [SHA-256 校验文件](https://github.com/itstuantuan/SilkStage/releases/download/v0.1.0/SHA256SUMS.txt)
+
 [快速上手](#start) · [常用操作](#controls) · [源码构建](#build) · [恢复桌面](#restore) · [进阶指南](docs/guide.zh-CN.md)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/panel-dark.png">
-  <img src="docs/panel-light.png" width="754" alt="SilkStage 桌面控制台，展示台前调度、桌面抽屉、悬浮 Dock 和顶部菜单栏的独立开关">
-</picture>
-
 </div>
+
+## 功能演示
+
+**台前调度**　单击侧边预览，在出行清单与照片之间切换。按住 <kbd>Shift</kbd> 再单击，可以让两个窗口同台显示。
+
+![单击侧边卡片，照片窗口展开，清单窗口收回侧边](docs/stage.gif)
+
+| 双屏联动 | 启动台搜索 |
+| :--- | :--- |
+| ![指针移到副屏上沿，Dock 和顶部菜单一起切换](docs/dual.gif) | ![从九宫格打开启动台，输入海报，筛选桌面项目](docs/launch.gif) |
+| 鼠标移到副屏上沿，Dock 跟过来，菜单自动展开。 | 点击九宫格，输入「海报」就能找到「海报设计」。 |
+
+以上动图使用示例窗口演示操作。实际界面会随主题、屏幕缩放和版本变化。
 
 SilkStage 是一套受 macOS 启发的 Windows 桌面工具。你可以只开启台前调度，保留熟悉的 Windows 任务栏，也可以启用悬浮 Dock、顶部菜单栏和桌面启动台。控制台在应用设置后退出，需要调整时再打开即可。
 
@@ -22,7 +34,12 @@ SilkStage 是一套受 macOS 启发的 Windows 桌面工具。你可以只开启
 <a id="start"></a>
 ## 快速上手
 
-1. **准备程序。** 拿到便携包后，完整解压到当前用户可写的目录，保持 `SilkStage.exe` 和 `app` 文件夹在同一级。如果从 GitHub 下载的是源码，请先[构建项目](#build)。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/panel-dark.png">
+  <img src="docs/panel-light.png" width="754" alt="SilkStage 桌面控制台，展示台前调度、桌面抽屉、悬浮 Dock 和顶部菜单栏的独立开关">
+</picture>
+
+1. **准备程序。** [直接下载 Windows x64 便携版](https://github.com/itstuantuan/SilkStage/releases/download/v0.1.0/SilkStage-v0.1.0-windows-x64.zip)，完整解压到当前用户可写的目录，保持 `SilkStage.exe` 和 `app` 文件夹在同一级。如果从 GitHub 下载的是源码，请先[构建项目](#build)。
 2. **选择组件。** 运行 `SilkStage.exe`。首次构建默认只开启「台前调度」。想使用图中的布局，再勾选「悬浮 Dock」「Dock 常驻」和「顶部菜单栏」。
 3. **点击「应用并启动」。** 想设置窗口分组、排除应用或选择调度显示器，重新打开控制台，点击「调度设置」。
 
