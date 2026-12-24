@@ -187,7 +187,38 @@ pub(super) fn set_mark_color(exe: &str, c: Option<u32>) {
     }
 }
 
-// On the default floating Dock the corner badge already signals attention.
+// Center the glyph and hover surface on the same physical pixel grid.
+// Keep the last few pixels free for the stationary focus / attention indicator.
+fn dock_tile(x:i32,width:i32,mid:i32,height:i32,glyph:i32,lift:i32)->RECT{
+    let center=mid-sc(2)-lift;
+    let limit=(width-sc(4)).min(height-sc(6)).min(glyph+sc(10));
+    let side=glyph+((limit-glyph).max(0)/2)*2;
+    let left=x+(width-side)/2;
+    let top=center-side/2;
+    RECT{left,top,right:left+side,bottom:top+side}
+}
+
+#[test]
+fn dock_focus_centering(){
+    let saved=SCALE.get();
+    for dpi in [1.,1.25,1.5,1.75,2.]{
+        SCALE.set(dpi);
+        for size in [sc(19),sc(24),sc(28),sc(32)]{
+            for lift in 0..=sc(2){
+                let tile=dock_tile(17,sc(40),sc(32),sc(40),size,lift);
+                let ix=17+(sc(40)-size)/2;
+                let iy=sc(32)-sc(2)-lift-size/2;
+                assert_eq!(ix-tile.left,tile.right-ix-size);
+                assert_eq!(iy-tile.top,tile.bottom-iy-size);
+                assert!(tile.top>=sc(8));
+                assert!(tile.bottom<=sc(48));
+            }
+        }
+    }
+    SCALE.set(saved);
+}
+
+// The floating Dock shows focus and pending attention, not background dots.
 // Retain the user's explicit dot, line and hidden styles.
 fn focus_only(floating:bool,style:u32)->bool{floating && style==0}
 
@@ -604,13 +635,20 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
             let (th, ta, tp) = (if lifted { 1.0 } else { hv(i as i32, hot == i as i32) }, hv(2000 + i as i32, act), press_t(i as i32));
-            if dock_glass::selected() && !labeled {
-                // Keep focus in the indicator. A small neutral surface follows hover only.
+            let floating=dock_glass::selected() && !labeled;
+            let lens=if floating && !lifted{silk::lens(x+bw/2,bw)}else{0.};
+            let rise=(sc(2) as f32*lens*(1.-tp)).round() as i32;
+            let isz=icon_px().min(bw-sc(6)).min(bot-top-sc(4));
+            let pitch=sc(7);
+            let dot=(pitch*3/4).max(3);
+            let glyph=if i==0{pitch*2+dot}else{isz};
+            let tile=dock_tile(x,bw,mid,bot-top,glyph,rise);
+            let inset=(tile.right-tile.left-glyph)/2;
+            let (gx,gy)=(tile.left+inset,tile.top+inset);
+            if floating {
                 if th>0.01 || tp>0.01 {
-                    let inset=sc(2);
-                    let tile=RECT{left:x+inset,right:x+bw-inset,top:top+sc(1),bottom:bot-sc(3)};
-                    let ink=mix(pal().bg,pal().text,if style().light(){0.075}else{0.105});
-                    fill(dc,tile,mix(mix(pal().bg,ink,th),pal().accent,tp*0.14),sc(16));
+                    let ink=mix(pal().bg,pal().text,if style().light(){0.085}else{0.125});
+                    fill(dc,tile,mix(mix(pal().bg,ink,th),pal().accent,tp*0.12),sc(19));
                 }
             } else if th > 0.01 || ta > 0.01 || tp > 0.0 {
                 let base = if labeled { mix(pal().bg, pal().text, 0.05) } else { pal().bg };
@@ -623,13 +661,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             }
             if i == 0 {
                 if dock_glass::selected(){
-                    let lift=silk::lens(x+bw/2,bw);
-                    let pitch=sc(7);
-                    let side=(pitch*3/4).max(3);
-                    for row in -1..=1 {for col in -1..=1 {
-                        let left=x+bw/2+pitch*col-side/2;
-                        let y=mid+pitch*row-side/2-(sc(3) as f32*lift*(1.-tp)).round() as i32;
-                        fill(dc,RECT{left,top:y,right:left+side,bottom:y+side},mix(pal().accent,pal().text,0.18+(row+1) as f32*0.16),side/2);
+                    for row in 0..3 {for col in 0..3 {
+                        let left=gx+pitch*col;
+                        let y=gy+pitch*row;
+                        fill(dc,RECT{left,top:y,right:left+dot,bottom:y+dot},mix(pal().accent,pal().text,0.18+row as f32*0.16),dot/2);
                     }}
                     continue;
                 }
@@ -661,18 +696,19 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let col = if att && dock_glass::selected(){rgb(242,149,60)}else if dock_glass::selected(){mix(mix(pal().bg,pal().text,if min{0.32}else{0.58}),mix(pal().accent,pal().text,0.18),ta)}else if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
                 app_mark(dc, RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + sc(3) }, bw, &b.wins, col, act || att, false);
             } else {
-                let lens=if dock_glass::selected() && !lifted {silk::lens(x+bw/2,bw)} else {0.};
-                let base=icon_px().min(bw-sc(6)).min(bot-top-sc(4));
-                // No resampling during hover or press. Keep the source raster aligned to device pixels.
-                let isz=base;
-                let dy=(sc(3) as f32*lens*(1.-tp)).round() as i32;
-                let iy=(mid-isz/2-sc(2)-dy).max(sc(1));
-                task_icon(dc,ic,x+(bw-isz)/2,iy,isz,att,&b.wins);
-                if focus_only(dock_glass::selected(),opt(Opt::IndicatorStyle)) {
-                    if ta>0.04 && !b.wins.is_empty(){
+                let (ix,iy)=if floating{(gx,gy)}else{(x+(bw-isz)/2,(mid-isz/2-sc(2)).max(sc(1)))};
+                task_icon(dc,ic,ix,iy,isz,att,&b.wins);
+                if focus_only(floating,opt(Opt::IndicatorStyle)) {
+                    if att && !b.wins.is_empty(){
+                        let d=sc(4).max(3);
+                        let left=x+(bw-d)/2;
+                        let top=bot-sc(3);
+                        let amber=if style().light(){rgb(239,136,36)}else{rgb(255,179,83)};
+                        fill(dc,RECT{left,top,right:left+d,bottom:top+d},amber,d);
+                    } else if ta>0.04 && !b.wins.is_empty(){
                         let width=sc(6)+(sc(8) as f32*ta).round() as i32;
                         let left=x+(bw-width)/2;
-                        let top=bot-sc(5);
+                        let top=bot-sc(2);
                         let accent=mark_color(&b.wins).unwrap_or_else(||if style().light(){rgb(49,96,215)}else{rgb(132,175,255)});
                         let color=mix(pal().bg,accent,ta);
                         fill(dc,RECT{left,top,right:left+width,bottom:top+sc(2).max(2)},color,sc(2));
