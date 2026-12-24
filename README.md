@@ -6,9 +6,9 @@
 
 在侧边切换窗口组，把鼠标移到另一块屏幕的上沿或底边，Dock 和菜单栏就会跟过去。
 
-<a href="https://github.com/itstuantuan/SilkStage/releases/download/v0.1.0/SilkStage-v0.1.0-windows-x64.zip"><img src="docs/download.svg" width="295" alt="直接下载 SilkStage v0.1.0 Windows x64 便携版"></a>
+<a href="https://github.com/itstuantuan/SilkStage/releases/download/v0.1.1/SilkStage-v0.1.1-windows-x64.zip"><img src="docs/download.svg" width="295" alt="直接下载 SilkStage v0.1.1 Windows x64 便携版"></a>
 
-**v0.1.0** · 13.6 MiB · [发布说明](https://github.com/itstuantuan/SilkStage/releases/tag/v0.1.0) · [SHA-256 校验文件](https://github.com/itstuantuan/SilkStage/releases/download/v0.1.0/SHA256SUMS.txt)
+**v0.1.1** · Windows x64 便携版 · [发布说明](https://github.com/itstuantuan/SilkStage/releases/tag/v0.1.1) · [SHA-256 校验文件](https://github.com/itstuantuan/SilkStage/releases/download/v0.1.1/SHA256SUMS.txt)
 
 [快速上手](#start) · [常用操作](#controls) · [源码构建](#build) · [恢复桌面](#restore) · [进阶指南](docs/guide.zh-CN.md)
 
@@ -39,7 +39,7 @@ SilkStage 是一套受 macOS 启发的 Windows 桌面工具。你可以只开启
   <img src="docs/panel-light.png" width="754" alt="SilkStage 桌面控制台，展示台前调度、桌面抽屉、悬浮 Dock 和顶部菜单栏的独立开关">
 </picture>
 
-1. **准备程序。** [直接下载 Windows x64 便携版](https://github.com/itstuantuan/SilkStage/releases/download/v0.1.0/SilkStage-v0.1.0-windows-x64.zip)，完整解压到当前用户可写的目录，保持 `SilkStage.exe` 和 `app` 文件夹在同一级。如果从 GitHub 下载的是源码，请先[构建项目](#build)。
+1. **准备程序。** [直接下载 Windows x64 便携版](https://github.com/itstuantuan/SilkStage/releases/download/v0.1.1/SilkStage-v0.1.1-windows-x64.zip)，完整解压到当前用户可写的目录，保持 `SilkStage.exe` 和 `app` 文件夹在同一级。如果从 GitHub 下载的是源码，请先[构建项目](#build)。
 2. **选择组件。** 运行 `SilkStage.exe`。首次构建默认只开启「台前调度」。想使用图中的布局，再勾选「悬浮 Dock」「Dock 常驻」和「顶部菜单栏」。
 3. **点击「应用并启动」。** 想设置窗口分组、排除应用或选择调度显示器，重新打开控制台，点击「调度设置」。
 
@@ -65,9 +65,17 @@ SilkStage 是一套受 macOS 启发的 Windows 桌面工具。你可以只开启
 
 拖动窗口、打开菜单或目标屏幕处于全屏状态时，自动切换会暂停。想让副屏一直留空，右键 Dock 选择「将 Dock 固定在主屏」。
 
-### 红点代表什么？
+### Dock 上的短线和圆点代表什么？
 
-顶部图标的红点表示应用发出了提醒。SilkStage 会响应窗口闪烁、托盘气泡和部分托盘图标闪烁。没有托盘图标的应用请求窗口闪烁时，也能临时出现在顶部。点击并激活对应应用后，红点清除。
+| 标记 | 含义 |
+| --- | --- |
+| 蓝色短线 | 当前应用。切换窗口时，短线会轻微伸缩 |
+| 底部橙点 | 后台应用请求关注 |
+| 右上角红点 | 同一次提醒的角标。应用自带角标或数字时优先显示它 |
+
+从 v0.1.1 起，默认悬浮 Dock 不再给每个后台应用加灰点。鼠标移入时，图标与高亮底板一起上浮，按下时同步回落。
+
+顶部菜单和 Dock 都会响应窗口闪烁、托盘气泡和部分托盘图标闪烁。托盘提醒按进程匹配 Dock 窗口。没有托盘图标的应用请求窗口闪烁时，也能临时出现在顶部。点击并激活对应应用后，红点清除。
 
 红点不表示未读数量。提醒功能不读取聊天正文，也不会强制展开顶部菜单。仅发送 Windows 通知中心横幅的应用可能不会触发红点。
 
